@@ -3807,13 +3807,13 @@
       if (!document.hidden) {
         const liveMediaVid = document.getElementById('live-media-video');
         const prevCovered = !!(
-          (previewVideoStream && previewVideoStream.style.display !== 'none' && previewVideoStream.srcObject) ||
-          (previewWcamIframe && previewWcamIframe.style.display !== 'none')
+          (previewVideoStream && previewVideoStream.style.display === 'block' && previewVideoStream.srcObject) ||
+          (previewWcamIframe && previewWcamIframe.style.display === 'block' && previewWcamIframe.dataset.loadedUrl)
         );
         const liveCovered = !!(
-          (liveVideoStream && liveVideoStream.style.display !== 'none' && liveVideoStream.srcObject) ||
-          (liveWcamIframe && liveWcamIframe.style.display !== 'none') ||
-          (liveMediaVid && liveMediaVid.style.display !== 'none')
+          (liveVideoStream && liveVideoStream.style.display === 'block' && liveVideoStream.srcObject) ||
+          (liveWcamIframe && liveWcamIframe.style.display === 'block' && liveWcamIframe.dataset.loadedUrl) ||
+          (liveMediaVid && liveMediaVid.style.display === 'block')
         );
 
         if (!prevCovered || !liveCovered) {
@@ -3907,8 +3907,35 @@
         img.src = formatLocalMediaUrl(state.customBgUrl);
         monitorImgCache.set(state.customBgUrl, img);
       }
-      if (img.complete && img.naturalWidth > 0) {
-        ctx.drawImage(img, 0, 0, w, h);
+      if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const imgRatio = img.naturalWidth / img.naturalHeight;
+        const canvasRatio = w / h;
+        const mismatch = Math.abs(imgRatio - canvasRatio) / canvasRatio;
+
+        if (mismatch > 0.12) {
+          // Non-16:9 flyer/portrait image: broadcast soft-blur stretched side-fill behind sharp centered flyer
+          const padX = w * 0.015;
+          const padY = h * 0.015;
+          ctx.save();
+          ctx.filter = 'blur(3.5px) brightness(0.95) saturate(1.08)';
+          ctx.drawImage(img, -padX, -padY, w + padX * 2, h + padY * 2);
+          ctx.restore();
+
+          const containScale = Math.min(w / img.naturalWidth, h / img.naturalHeight);
+          const fgW = img.naturalWidth * containScale;
+          const fgH = img.naturalHeight * containScale;
+          ctx.save();
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.58)';
+          ctx.shadowBlur = 14;
+          ctx.drawImage(img, (w - fgW) / 2, (h - fgH) / 2, fgW, fgH);
+          ctx.restore();
+        } else {
+          // Native widescreen image: clean cover fill
+          const coverScale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+          const drawW = img.naturalWidth * coverScale;
+          const drawH = img.naturalHeight * coverScale;
+          ctx.drawImage(img, (w - drawW) / 2, (h - drawH) / 2, drawW, drawH);
+        }
         return;
       }
     }
@@ -9700,7 +9727,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.4';
+          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.5';
         }
       } catch (err) {
         console.warn('Update check warning:', err);

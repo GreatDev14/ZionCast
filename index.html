@@ -70,7 +70,7 @@
         </button>
         <button id="btn-check-updates" class="btn-header-neutral btn-version-pill" title="Check GitHub for latest ZionCast updates">
           <span id="update-badge-icon">🔄</span>
-          <span id="update-badge-text">v1.7.4</span>
+          <span id="update-badge-text">v1.7.5</span>
         </button>
       </div>
     </div>
@@ -385,7 +385,7 @@
           <div class="monitor-screen-area" id="preview-screen-box">
             <canvas id="preview-canvas" class="monitor-bg-canvas"></canvas>
             <video id="preview-video-stream" class="monitor-video-stream" autoplay playsinline muted></video>
-            <iframe id="preview-wcam-iframe" class="monitor-wcam-iframe" src="" allow="camera; microphone; autoplay; fullscreen"></iframe>
+            <iframe id="preview-wcam-iframe" class="monitor-wcam-iframe" src="" allow="camera; microphone; autoplay; fullscreen" style="display: none;"></iframe>
             <div id="preview-youtube-overlay" class="monitor-youtube-overlay">
               <img id="preview-youtube-thumb" class="monitor-youtube-thumb" alt="YouTube Stream Preview">
               <div class="monitor-youtube-badge"><span class="live-pulse-dot"></span> YOUTUBE STREAM</div>
@@ -420,7 +420,7 @@
             <canvas id="live-canvas" class="monitor-bg-canvas"></canvas>
             <video id="live-media-video" class="monitor-video-stream" playsinline loop preload="metadata" style="display: none;"></video>
             <video id="live-video-stream" class="monitor-video-stream" autoplay playsinline muted></video>
-            <iframe id="live-wcam-iframe" class="monitor-wcam-iframe" src="" allow="camera; microphone; autoplay; fullscreen"></iframe>
+            <iframe id="live-wcam-iframe" class="monitor-wcam-iframe" src="" allow="camera; microphone; autoplay; fullscreen" style="display: none;"></iframe>
             <div id="live-youtube-overlay" class="monitor-youtube-overlay">
               <img id="live-youtube-thumb" class="monitor-youtube-thumb" alt="YouTube Live Stream">
               <div class="monitor-youtube-badge"><span class="live-pulse-dot"></span> LIVE ON TV</div>
@@ -1378,7 +1378,7 @@ My chains are gone, I've been set free..."></textarea>
       <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px;">
         <div id="update-modal-banner" style="padding: 12px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: var(--radius-sm);">
           <div style="font-weight: 800; font-size: 0.95rem; color: var(--accent-gold);" id="update-modal-title">Checking for updates...</div>
-          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.4</div>
+          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.5</div>
         </div>
         <div id="update-modal-notes-wrap" style="display: none;">
           <label class="form-label" style="margin-bottom: 4px;">What's New in this Release:</label>

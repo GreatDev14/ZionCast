@@ -17,7 +17,53 @@
   function getStandbyCameraVideoEl() { return activeCamLayerIdx === 0 ? camLayerB : camLayerA; }
   const wcamIframe = document.getElementById('display-wcam-iframe');
   const mediaVideo = document.getElementById('display-video-bg');
+  const mediaImgBlur = document.getElementById('display-img-blur-bg');
   const mediaImg = document.getElementById('display-img-bg');
+
+  function hideMediaImageLayers(immediate = false) {
+    if (mediaImg) {
+      mediaImg.classList.remove('media-active');
+      if (immediate) mediaImg.style.display = 'none';
+    }
+    if (mediaImgBlur) {
+      mediaImgBlur.classList.remove('media-active');
+      if (immediate) mediaImgBlur.style.display = 'none';
+    }
+  }
+
+  function syncDisplayImageFitMode() {
+    if (!mediaImg || !mediaImg.naturalWidth || !mediaImg.naturalHeight) return;
+    const screenW = window.innerWidth || 1920;
+    const screenH = window.innerHeight || 1080;
+    const imgRatio = mediaImg.naturalWidth / mediaImg.naturalHeight;
+    const screenRatio = screenW / screenH;
+    const mismatch = Math.abs(imgRatio - screenRatio) / screenRatio;
+    const needsAmbientBlur = mismatch > 0.12;
+
+    if (needsAmbientBlur) {
+      mediaImg.classList.add('image-fit-contain');
+      if (mediaImgBlur) {
+        if (mediaImgBlur.src !== mediaImg.src) {
+          mediaImgBlur.src = mediaImg.src;
+        }
+        if (mediaImg.style.display !== 'none' && mediaImg.classList.contains('media-active')) {
+          mediaImgBlur.style.display = 'block';
+          mediaImgBlur.classList.add('media-active');
+        }
+      }
+    } else {
+      mediaImg.classList.remove('image-fit-contain');
+      if (mediaImgBlur) {
+        mediaImgBlur.classList.remove('media-active');
+        mediaImgBlur.style.display = 'none';
+      }
+    }
+  }
+
+  if (mediaImg) {
+    mediaImg.addEventListener('load', syncDisplayImageFitMode);
+  }
+  window.addEventListener('resize', syncDisplayImageFitMode);
   const scrim = document.getElementById('display-scrim');
   const textContainer = document.getElementById('display-text-container');
   const badgeTitle = document.getElementById('display-badge');
@@ -673,7 +719,7 @@
           prevEl.srcObject = null;
         }
         if (state.cameraEnabled && state.cameraMode === 'preacher') {
-          if (mediaImg) { mediaImg.classList.remove('media-active'); mediaImg.style.display = 'none'; }
+          hideMediaImageLayers(true);
           if (mediaVideo) {
             mediaVideo.classList.remove('media-active');
             mediaVideo.style.display = 'none';
@@ -1118,7 +1164,8 @@
       if (dimmerCurtain) {
         dimmerCurtain.style.opacity = (100 - bVal) / 100;
       }
-      if (mediaImg) mediaImg.style.filter = 'none';
+      if (mediaImg) mediaImg.style.filter = '';
+      if (mediaImgBlur) mediaImgBlur.style.filter = '';
       if (mediaVideo) mediaVideo.style.filter = 'none';
       if (camLayerA) camLayerA.style.filter = 'none';
       if (camLayerB) camLayerB.style.filter = 'none';
@@ -1133,7 +1180,10 @@
       const boostFactor = bVal / 100;
       // Exponential luminous amplification with contrast tuning to keep colors punchy
       const boostFilter = `brightness(${boostFactor}) contrast(${1 + (boostFactor - 1) * 0.15}) saturate(${1 + (boostFactor - 1) * 0.1})`;
-      if (mediaImg) mediaImg.style.filter = boostFilter;
+      if (mediaImg) mediaImg.style.filter = mediaImg.classList.contains('image-fit-contain')
+        ? `${boostFilter} drop-shadow(0 0 28px rgba(0, 0, 0, 0.58))`
+        : boostFilter;
+      if (mediaImgBlur) mediaImgBlur.style.filter = `blur(7px) brightness(${(0.95 * boostFactor).toFixed(2)}) saturate(${(1.08 + (boostFactor - 1) * 0.1).toFixed(2)})`;
       // Keep zero-copy hardware video overlay active unless user significantly boosts brightness (>115%)
       if (mediaVideo) mediaVideo.style.filter = bVal > 115 ? `brightness(${boostFactor})` : 'none';
       if (camLayerA) camLayerA.style.filter = bVal > 115 ? `brightness(${boostFactor})` : 'none';
@@ -1201,9 +1251,8 @@
     if (state.backgroundType === 'youtube' && state.youtubeVideoId) {
       canvas.style.opacity = '0';
       canvas.style.display = 'none';
-      mediaImg.classList.remove('media-active');
+      hideMediaImageLayers(true);
       mediaVideo.classList.remove('media-active');
-      mediaImg.style.display = 'none';
       mediaVideo.style.display = 'none';
       if (!mediaVideo.paused) {
         try { mediaVideo.pause(); } catch (_) {}
@@ -1243,9 +1292,8 @@
       if (state.cameraEnabled && state.cameraMode !== 'none') {
         // Keep current media/slide untouched until the camera layer has faded in cleanly (prevents bare theme flash!)
         if (camVisiblyLiveNow) {
-          mediaImg.classList.remove('media-active');
+          hideMediaImageLayers(true);
           mediaVideo.classList.remove('media-active');
-          mediaImg.style.display = 'none';
           mediaVideo.style.display = 'none';
           if (!mediaVideo.paused) {
             try { mediaVideo.pause(); } catch (_) {}
@@ -1255,8 +1303,7 @@
       } else if (state.backgroundType === 'video' && state.customBgUrl) {
         canvas.style.opacity = '0';
         canvas.style.display = 'none';
-        mediaImg.classList.remove('media-active');
-        mediaImg.style.display = 'none';
+        hideMediaImageLayers(true);
         mediaVideo.style.display = 'block';
 
         const rawKey = String(state.customBgUrl);
@@ -1322,13 +1369,16 @@
         const rawImgKey = String(state.customBgUrl);
         if (mediaImg.dataset.loadedRawUrl !== rawImgKey) {
           mediaImg.dataset.loadedRawUrl = rawImgKey;
-          mediaImg.src = formatMediaUrl(rawImgKey);
+          const formattedImg = formatMediaUrl(rawImgKey);
+          mediaImg.src = formattedImg;
+          if (mediaImgBlur) mediaImgBlur.src = formattedImg;
         }
         mediaImg.classList.add('media-active');
+        syncDisplayImageFitMode();
       } else {
         // Procedural canvas mode
         mediaVideo.classList.remove('media-active');
-        mediaImg.classList.remove('media-active');
+        hideMediaImageLayers(false);
         if (!mediaVideo.paused) {
           try { mediaVideo.pause(); } catch (_) {}
         }
@@ -1336,7 +1386,8 @@
         setTimeout(() => {
           if (state.backgroundType === 'procedural') {
             mediaVideo.style.display = 'none';
-            mediaImg.style.display = 'none';
+            if (mediaImg) mediaImg.style.display = 'none';
+            if (mediaImgBlur) mediaImgBlur.style.display = 'none';
           }
         }, 350);
         canvas.style.display = 'block';

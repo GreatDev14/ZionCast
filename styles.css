@@ -2084,6 +2084,18 @@ body.studio-mode .studio-comms-panel {
   opacity: 1;
 }
 
+.display-img-blur-bg {
+  object-fit: fill;
+  transform: scale(1.03) translateZ(0);
+  filter: blur(7px) brightness(0.95) saturate(1.08);
+  pointer-events: none;
+}
+
+#display-img-bg.image-fit-contain {
+  object-fit: contain;
+  filter: drop-shadow(0 0 28px rgba(0, 0, 0, 0.58));
+}
+
 .display-camera-layer {
   position: absolute;
   top: 0;
