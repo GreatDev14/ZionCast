@@ -1410,7 +1410,14 @@
           }
         } catch (_) {}
         pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'connected') applyRelayBitrate(pc, 12000000);
+          if (pc.connectionState === 'connected') {
+            applyRelayBitrate(pc, 8000000);
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            if (relayPcs.get(msg.relayId) === entry) {
+              try { pc.close(); } catch (_) {}
+              relayPcs.delete(msg.relayId);
+            }
+          }
         };
         pc.onicecandidate = (iceEv) => {
           if (iceEv.candidate) {
@@ -1423,9 +1430,9 @@
         };
         try {
           const offer = await pc.createOffer();
-          const boosted = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 12000, 4000, 8000) });
+          const boosted = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 8000, 2000, 5000) });
           await pc.setLocalDescription(boosted);
-          applyRelayBitrate(pc, 12000000);
+          applyRelayBitrate(pc, 8000000);
           const curZoom = devId.startsWith('wcam-offline:') ? (offlineControlWcamZoom.get(devId.split(':')[1] || '1') || 1) : 1;
           wcamRelayChan.postMessage({
             type: 'relay-offer',
@@ -1492,15 +1499,26 @@
     });
     const newTrack = stream && stream.getVideoTracks().find(t => t.readyState === 'live');
     if (newTrack) {
-      relayPcs.forEach((entry) => {
-        if (entry.deviceId === devId && entry.pc && entry.pc.connectionState !== 'closed') {
+      let swappedHealthyRelay = false;
+      relayPcs.forEach((entry, rid) => {
+        if (entry.deviceId === devId && entry.pc) {
+          const st = entry.pc.connectionState || entry.pc.iceConnectionState || '';
+          if (st === 'closed' || st === 'failed' || st === 'disconnected') {
+            try { entry.pc.close(); } catch (_) {}
+            relayPcs.delete(rid);
+            return;
+          }
           entry.pc.getSenders().forEach(s => {
-            if (s.track && s.track.kind === 'video') {
+            if (!s.track || s.track.kind === 'video') {
               s.replaceTrack(newTrack).catch(() => {});
+              swappedHealthyRelay = true;
             }
           });
         }
       });
+      if (!swappedHealthyRelay && wcamRelayChan && state.cameraEnabled && state.cameraDeviceId === devId) {
+        wcamRelayChan.postMessage({ type: 'relay-renegotiate', deviceId: devId });
+      }
     }
     if (selectedViewfinderDeviceId === devId && state.cameraDisplaySectionOpen) {
       setMonitorWcamIframe(previewWcamIframe, '');
@@ -1545,13 +1563,24 @@
       }
     } catch (_) {}
 
+    let offerWatchdogTimer = null;
     pc.ontrack = (ev) => {
       if (offlineControlWcamPcs.get(cleanSlot) !== pc) return;
+      if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
       const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
       offlineControlWcamStreams.set(cleanSlot, stream);
       attachOfflineStreamToActiveTargets(cleanSlot, stream);
       if (ev.track) {
         ev.track.onunmute = () => attachOfflineStreamToActiveTargets(cleanSlot, stream);
+        ev.track.onended = () => {
+          if (offlineControlWcamPcs.get(cleanSlot) === pc && (state.offlineWirelessCams || []).some(c => String(c.slot) === cleanSlot)) {
+            setTimeout(() => {
+              if (offlineControlWcamPcs.get(cleanSlot) === pc) {
+                startControlOfflineWcamPeer(cleanSlot, true);
+              }
+            }, 1000);
+          }
+        };
       }
     };
 
@@ -1597,7 +1626,7 @@
 
     try {
       const offer = await pc.createOffer({ offerToReceiveVideo: true });
-      const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 10000, 1000, 3000) });
+      const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 5500, 800, 2200) });
       await pc.setLocalDescription(boostedOffer);
       await sendControlCamSignal({
         type: 'offer',
@@ -1606,6 +1635,17 @@
         viewerId: offlineControlViewerId,
         sdp: pc.localDescription
       });
+      // Offer/track watchdog: if phone didn't answer or deliver video within 6s, auto-retry cleanly
+      offerWatchdogTimer = setTimeout(() => {
+        offerWatchdogTimer = null;
+        if (offlineControlWcamPcs.get(cleanSlot) !== pc) return;
+        const curStream = offlineControlWcamStreams.get(cleanSlot);
+        const hasLive = !!(curStream && curStream.getVideoTracks().some(t => t.readyState === 'live'));
+        const stillListed = (state.offlineWirelessCams || []).some(c => String(c.slot) === cleanSlot);
+        if (!hasLive && stillListed) {
+          startControlOfflineWcamPeer(cleanSlot, true);
+        }
+      }, 6000);
     } catch (err) {
       console.warn('[Control WCam Offer Error]', err);
     }
@@ -2924,6 +2964,27 @@
       });
     }
     cameraCardStreams.set(deviceId, stream);
+    const vTrack = stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+    if (vTrack) {
+      vTrack.onended = () => {
+        if (cameraCardStreams.get(deviceId) === stream) {
+          cameraCardStreams.delete(deviceId);
+        }
+        if (state.cameraEnabled && state.cameraDeviceId === deviceId && !String(deviceId).startsWith('wcam-')) {
+          setTimeout(async () => {
+            if (!(state.cameraEnabled && state.cameraDeviceId === deviceId)) return;
+            try {
+              const recovered = await acquireSharedCameraStream(deviceId);
+              if (recovered) {
+                setMonitorVideoStream(liveVideoStream, recovered);
+                if (selectedViewfinderDeviceId === deviceId) setMonitorVideoStream(previewVideoStream, recovered);
+                if (wcamRelayChan) wcamRelayChan.postMessage({ type: 'relay-renegotiate', deviceId });
+              }
+            } catch (_) {}
+          }, 900);
+        }
+      };
+    }
     return stream;
   }
 
@@ -3034,6 +3095,11 @@
     try {
       const existing = cameraCardStreams.get(deviceId);
       if (existing && existing.getVideoTracks().some(t => t.readyState === 'live')) {
+        // NEVER risk killing or falsely dropping a live on-air hardware camera during background watchdog scans
+        if (state.cameraEnabled && state.cameraDeviceId === deviceId) {
+          cameraSignalCache.set(deviceId, { isLive: true, time: Date.now() });
+          return true;
+        }
         stream = existing;
         wasExistingStream = true;
       } else {
@@ -9727,7 +9793,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.5';
+          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.6';
         }
       } catch (err) {
         console.warn('Update check warning:', err);

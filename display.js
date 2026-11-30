@@ -528,6 +528,13 @@
         }
         return;
       }
+      if (msg.type === 'relay-renegotiate' && msg.deviceId) {
+        if (state.cameraEnabled && state.cameraMode !== 'none' && String(state.cameraDeviceId || '') === String(msg.deviceId)) {
+          activeCameraDeviceId = null;
+          setupCameraFeed(state.cameraDeviceId, state.cameraMode, state.cameraDeviceLabel);
+        }
+        return;
+      }
       if (!msg.relayId) return;
       const waiter = pendingRelayWaiters.get(msg.relayId);
       if (msg.type === 'relay-unavailable') {
@@ -544,8 +551,35 @@
         try {
           const pc = new RTCPeerConnection({ iceServers: [] });
           relayPcMap.set(msg.relayId, { pc, pendingIce: [] });
+          const triggerRelayRecover = () => {
+            if (activeRelayId !== msg.relayId) return;
+            if (!state.cameraEnabled || state.cameraMode === 'none') return;
+            const curDev = state.cameraDeviceId;
+            const curMode = state.cameraMode;
+            const curLabel = state.cameraDeviceLabel;
+            setTimeout(() => {
+              if (activeRelayId === msg.relayId && state.cameraEnabled && state.cameraDeviceId === curDev) {
+                activeCameraDeviceId = null;
+                setupCameraFeed(curDev, curMode, curLabel);
+              }
+            }, 700);
+          };
+          pc.oniceconnectionstatechange = () => {
+            if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+              triggerRelayRecover();
+            } else if (pc.iceConnectionState === 'disconnected') {
+              setTimeout(() => {
+                if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+                  triggerRelayRecover();
+                }
+              }, 3000);
+            }
+          };
           pc.ontrack = (trkEv) => {
             const stream = (trkEv.streams && trkEv.streams[0]) ? trkEv.streams[0] : new MediaStream([trkEv.track]);
+            if (trkEv.track) {
+              trkEv.track.onended = triggerRelayRecover;
+            }
             if (pendingRelayWaiters.has(msg.relayId)) {
               pendingRelayWaiters.delete(msg.relayId);
               waiter.finish(stream);
@@ -843,8 +877,12 @@
         try { offlineWcamPc.close(); } catch (_) {}
         offlineWcamPc = null;
       }
+      offlineWcamPendingIce = [];
       const pc = new RTCPeerConnection({ iceServers: [] });
       offlineWcamPc = pc;
+      let offerWatchdog = null;
+      let discRecoverTimer = null;
+      let gotLiveTrack = false;
       try {
         const tr = pc.addTransceiver('video', { direction: 'recvonly' });
         if (tr && typeof tr.setCodecPreferences === 'function' && RTCRtpReceiver.getCapabilities) {
@@ -858,7 +896,9 @@
       } catch (_) {}
 
       pc.ontrack = (ev) => {
-        if (offlineWcamSlot !== cleanSlot) return;
+        if (offlineWcamPc !== pc || offlineWcamSlot !== cleanSlot) return;
+        gotLiveTrack = true;
+        if (offerWatchdog) { clearTimeout(offerWatchdog); offerWatchdog = null; }
         const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
         const isLiveRightNow = state.cameraEnabled && state.cameraMode !== 'none' && String(state.cameraDeviceId || '') === `wcam-offline:${cleanSlot}`;
         if (isLiveRightNow) {
@@ -883,7 +923,7 @@
       };
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && offlineWcamSlot === cleanSlot) {
+        if (ev.candidate && offlineWcamPc === pc && offlineWcamSlot === cleanSlot) {
           sendWcamSignal({
             type: 'ice',
             targetRole: 'publisher',
@@ -894,16 +934,31 @@
         }
       };
 
-      pc.oniceconnectionstatechange = () => {
+      const onHealthChange = () => {
         if (offlineWcamPc !== pc || offlineWcamSlot !== cleanSlot) return;
-        if (pc.iceConnectionState === 'failed') {
+        const st = pc.iceConnectionState || pc.connectionState;
+        if (st === 'connected' || st === 'completed') {
+          if (discRecoverTimer) { clearTimeout(discRecoverTimer); discRecoverTimer = null; }
+        } else if (st === 'failed') {
+          if (discRecoverTimer) { clearTimeout(discRecoverTimer); discRecoverTimer = null; }
           setTimeout(() => {
             if (offlineWcamPc === pc && offlineWcamSlot === cleanSlot) {
               initiateOfferForSlot();
             }
-          }, 1500);
+          }, 1200);
+        } else if (st === 'disconnected') {
+          if (discRecoverTimer) clearTimeout(discRecoverTimer);
+          discRecoverTimer = setTimeout(() => {
+            discRecoverTimer = null;
+            if (offlineWcamPc === pc && offlineWcamSlot === cleanSlot &&
+                (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+              initiateOfferForSlot();
+            }
+          }, 3500);
         }
       };
+      pc.oniceconnectionstatechange = onHealthChange;
+      pc.onconnectionstatechange = onHealthChange;
 
       try {
         const offer = await pc.createOffer({ offerToReceiveVideo: true });
@@ -915,48 +970,75 @@
           viewerId: offlineWcamViewerId,
           sdp: pc.localDescription
         });
+        offerWatchdog = setTimeout(() => {
+          offerWatchdog = null;
+          if (offlineWcamPc === pc && offlineWcamSlot === cleanSlot && !gotLiveTrack) {
+            initiateOfferForSlot();
+          }
+        }, 6000);
       } catch (err) {
         console.warn('[TV Offline WCam Offer Error]', err);
       }
     }
 
-    const sse = new EventSource(`${apiBase}/api/cam-events?role=viewer&viewerId=${encodeURIComponent(offlineWcamViewerId)}`);
-    offlineWcamSse = sse;
-    sse.onmessage = async (ev) => {
+    function connectDisplayOfflineSse() {
       if (offlineWcamSlot !== cleanSlot) return;
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'wcam-sync' && Array.isArray(msg.cams)) {
-          if (msg.cams.some(c => String(c.slot) === cleanSlot)) {
-            await initiateOfferForSlot();
-          }
-        } else if (msg.type === 'cam-joined' && msg.cam && String(msg.cam.slot) === cleanSlot) {
-          await initiateOfferForSlot();
-        } else if (msg.type === 'cam-left' && String(msg.slot) === cleanSlot) {
-          if (offlineWcamPc) {
-            try { offlineWcamPc.close(); } catch (_) {}
-            offlineWcamPc = null;
-          }
-          const cur = getActiveCameraVideoEl();
-          if (cur) cur.srcObject = null;
-        } else if (msg.type === 'answer' && String(msg.slot) === cleanSlot && offlineWcamPc && msg.sdp) {
-          await offlineWcamPc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-          if (offlineWcamPendingIce.length > 0) {
-            const queued = offlineWcamPendingIce.slice();
-            offlineWcamPendingIce = [];
-            for (const cand of queued) {
-              await offlineWcamPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      if (offlineWcamSse) {
+        try { offlineWcamSse.close(); } catch (_) {}
+        offlineWcamSse = null;
+      }
+      const sse = new EventSource(`${apiBase}/api/cam-events?role=viewer&viewerId=${encodeURIComponent(offlineWcamViewerId)}`);
+      offlineWcamSse = sse;
+      sse.onerror = () => {
+        try { sse.close(); } catch (_) {}
+        if (offlineWcamSse === sse) offlineWcamSse = null;
+        if (offlineWcamSlot === cleanSlot) {
+          setTimeout(connectDisplayOfflineSse, 2000);
+        }
+      };
+      sse.onmessage = async (ev) => {
+        if (offlineWcamSlot !== cleanSlot) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'wcam-sync' && Array.isArray(msg.cams)) {
+            if (msg.cams.some(c => String(c.slot) === cleanSlot)) {
+              const curSt = offlineWcamPc ? (offlineWcamPc.iceConnectionState || offlineWcamPc.connectionState) : '';
+              if (curSt !== 'connected' && curSt !== 'completed') {
+                await initiateOfferForSlot();
+              }
+            }
+          } else if (msg.type === 'cam-joined' && msg.cam && String(msg.cam.slot) === cleanSlot) {
+            const curSt = offlineWcamPc ? (offlineWcamPc.iceConnectionState || offlineWcamPc.connectionState) : '';
+            if (msg.trackChanged || (curSt !== 'connected' && curSt !== 'completed')) {
+              await initiateOfferForSlot();
+            }
+          } else if (msg.type === 'cam-left' && String(msg.slot) === cleanSlot) {
+            if (offlineWcamPc) {
+              try { offlineWcamPc.close(); } catch (_) {}
+              offlineWcamPc = null;
+            }
+            const cur = getActiveCameraVideoEl();
+            if (cur) cur.srcObject = null;
+          } else if (msg.type === 'answer' && String(msg.slot) === cleanSlot && offlineWcamPc && msg.sdp) {
+            await offlineWcamPc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            if (offlineWcamPendingIce.length > 0) {
+              const queued = offlineWcamPendingIce.slice();
+              offlineWcamPendingIce = [];
+              for (const cand of queued) {
+                await offlineWcamPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+              }
+            }
+          } else if (msg.type === 'ice' && String(msg.slot) === cleanSlot && offlineWcamPc && msg.candidate) {
+            if (offlineWcamPc.remoteDescription && offlineWcamPc.remoteDescription.type) {
+              await offlineWcamPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+            } else {
+              offlineWcamPendingIce.push(msg.candidate);
             }
           }
-        } else if (msg.type === 'ice' && String(msg.slot) === cleanSlot && offlineWcamPc && msg.candidate) {
-          if (offlineWcamPc.remoteDescription && offlineWcamPc.remoteDescription.type) {
-            await offlineWcamPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
-          } else {
-            offlineWcamPendingIce.push(msg.candidate);
-          }
-        }
-      } catch (_) {}
-    };
+        } catch (_) {}
+      };
+    }
+    connectDisplayOfflineSse();
   }
 
   async function setupCameraFeed(deviceId, mode, deviceLabel = '') {
