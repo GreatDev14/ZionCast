@@ -318,6 +318,61 @@
       "primaryColor": "#080614",
       "secondaryColor": "#28194a",
       "accentColor": "#eab308"
+    },
+    {
+      "id": "praise-stage-beams",
+      "name": "Praise Stage Beams",
+      "category": "Praise Energy",
+      "description": "High-energy sweeping magenta, cyan, and gold concert stage beams for upbeat praise.",
+      "type": "procedural-canvas",
+      "renderer": "praise-stage-beams",
+      "primaryColor": "#0c0624",
+      "secondaryColor": "#3b0764",
+      "accentColor": "#ec4899"
+    },
+    {
+      "id": "praise-gold-celebration",
+      "name": "Celebration Gold Sparks",
+      "category": "Praise Energy",
+      "description": "Joyful rising champagne-gold sparks and warm amber glow bursts for thanksgiving and high praise.",
+      "type": "procedural-canvas",
+      "renderer": "praise-gold-celebration",
+      "primaryColor": "#1c0f02",
+      "secondaryColor": "#6b3406",
+      "accentColor": "#fbbf24"
+    },
+    {
+      "id": "praise-electric-waves",
+      "name": "Electric Praise Waves",
+      "category": "Praise Energy",
+      "description": "Vibrant neon cyan, violet, and hot-pink soundwave ribbons moving at upbeat praise tempo.",
+      "type": "procedural-canvas",
+      "renderer": "praise-electric-waves",
+      "primaryColor": "#090420",
+      "secondaryColor": "#2e1065",
+      "accentColor": "#22d3ee"
+    },
+    {
+      "id": "praise-prism-burst",
+      "name": "Jubilee Prism Burst",
+      "category": "Praise Energy",
+      "description": "Rotating celebratory prism rays and expanding golden-pink harmonic rings behind praise lyrics.",
+      "type": "procedural-canvas",
+      "renderer": "praise-prism-burst",
+      "primaryColor": "#140424",
+      "secondaryColor": "#581c87",
+      "accentColor": "#fb923c"
+    },
+    {
+      "id": "praise-kingdom-fire",
+      "name": "Kingdom Fire Dance",
+      "category": "Praise Energy",
+      "description": "Kinetic crimson, molten gold, and orange praise flames with fast rising embers.",
+      "type": "procedural-canvas",
+      "renderer": "praise-kingdom-fire",
+      "primaryColor": "#1f0708",
+      "secondaryColor": "#7f1d1d",
+      "accentColor": "#fb923c"
     }
   ]
 }

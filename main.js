@@ -1,4 +1,4 @@
-const { app, BrowserWindow, screen, ipcMain, dialog, Menu, shell, session } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, dialog, Menu, shell, session, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -27,6 +27,10 @@ function getDbFilePath() {
     try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
   }
   return path.join(dir, 'zioncast_database.json');
+}
+
+function getSongSearchApiKeyPath() {
+  return path.join(app.getPath('userData'), 'brave-search-api-key.bin');
 }
 
 let currentDisplayState = {
@@ -843,6 +847,139 @@ ipcMain.handle('save-user-data', async (event, bundle) => {
   }
 });
 
+ipcMain.handle('get-song-search-api-key-status', async () => {
+  try {
+    await fs.promises.access(getSongSearchApiKeyPath());
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+});
+
+ipcMain.handle('save-song-search-api-key', async (event, apiKey) => {
+  if (typeof apiKey !== 'string' || apiKey.trim().length < 10 || apiKey.trim().length > 512) {
+    throw new Error('Enter a valid Brave Search API key.');
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('Secure local storage is unavailable on this device.');
+  }
+
+  const keyPath = getSongSearchApiKeyPath();
+  await fs.promises.mkdir(path.dirname(keyPath), { recursive: true });
+  await fs.promises.writeFile(keyPath, safeStorage.encryptString(apiKey.trim()));
+  return true;
+});
+
+async function getOptionalSongSearchApiKey() {
+  if (!safeStorage.isEncryptionAvailable()) return '';
+  try {
+    const encryptedKey = await fs.promises.readFile(getSongSearchApiKeyPath());
+    return safeStorage.decryptString(encryptedKey).trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+function stripLrcTimestamps(lrcText) {
+  return String(lrcText || '')
+    .replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*/g, '')
+    .trim();
+}
+
+// Instant zero-key online gospel song & lyrics search (LRCLIB open lyrics + optional Brave web results)
+ipcMain.handle('search-songs-online', async (event, query) => {
+  if (typeof query !== 'string' || !query.trim() || query.trim().length > 200) {
+    throw new Error('Enter a song title or artist (up to 200 characters) to search.');
+  }
+
+  const cleanQuery = query.trim();
+  const combined = [];
+  const seenKeys = new Set();
+
+  // 1. Primary: Free zero-key LRCLIB open lyrics API (returns actual full song lyrics!)
+  try {
+    const lrcUrl = new URL('https://lrclib.net/api/search');
+    lrcUrl.searchParams.set('q', cleanQuery);
+    const lrcResp = await fetch(lrcUrl, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'ZionCast/1.7.7 (Church Presentation Software)'
+      },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (lrcResp.ok) {
+      const lrcItems = await lrcResp.json();
+      if (Array.isArray(lrcItems)) {
+        for (const item of lrcItems) {
+          if (!item || !item.trackName) continue;
+          const plain = (typeof item.plainLyrics === 'string' && item.plainLyrics.trim())
+            ? item.plainLyrics.trim()
+            : stripLrcTimestamps(item.syncedLyrics);
+          if (!plain || plain.length < 20) continue;
+          const title = String(item.trackName).trim();
+          const artist = String(item.artistName || '').trim();
+          const dedupKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+          if (seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          combined.push({
+            type: 'lyrics',
+            title,
+            artist,
+            album: String(item.albumName || '').trim(),
+            lyrics: plain,
+            source: 'LRCLIB Lyrics',
+            url: ''
+          });
+          if (combined.length >= 12) break;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Song Search] LRCLIB lookup warning:', err.message);
+  }
+
+  // 2. Optional: If user configured a Brave Search API key, append web results when fewer than 6 lyrics hits
+  const braveKey = await getOptionalSongSearchApiKey();
+  if (braveKey && combined.length < 6) {
+    try {
+      const searchUrl = new URL('https://api.search.brave.com/res/v1/web/search');
+      searchUrl.searchParams.set('q', `${cleanQuery} gospel song lyrics`);
+      searchUrl.searchParams.set('count', '8');
+      const response = await fetch(searchUrl, {
+        headers: {
+          Accept: 'application/json',
+          'X-Subscription-Token': braveKey
+        },
+        signal: AbortSignal.timeout(12000)
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        const rawResults = payload && payload.web && Array.isArray(payload.web.results) ? payload.web.results : [];
+        for (const result of rawResults.slice(0, 8)) {
+          if (!result || typeof result.title !== 'string' || typeof result.url !== 'string') continue;
+          try {
+            const resultUrl = new URL(result.url);
+            if (resultUrl.protocol !== 'https:') continue;
+            combined.push({
+              type: 'web',
+              title: result.title,
+              artist: '',
+              lyrics: '',
+              url: resultUrl.toString(),
+              source: resultUrl.hostname
+            });
+          } catch (_) {}
+        }
+      }
+    } catch (err) {
+      console.warn('[Song Search] Brave Search warning:', err.message);
+    }
+  }
+
+  return combined;
+});
+
 // External browser launcher
 ipcMain.handle('open-external-url', async (event, url) => {
   if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
@@ -1115,5 +1252,159 @@ ipcMain.handle('generate-qr-data-url', async (event, text) => {
     return { success: true, dataUrl };
   } catch (err) {
     return { success: false, error: err.message };
+  }
+});
+
+// =========================================================================
+// LIVE TV OUTPUT RECORDER (Crash-Safe Streaming Disk Writer)
+// =========================================================================
+let tvRecStream = null;
+let tvRecFilePath = '';
+let tvRecFileName = '';
+let tvRecBytes = 0;
+let tvRecStartedAt = 0;
+
+function getTvRecordingsDir() {
+  let baseDir = '';
+  try {
+    baseDir = app.getPath('videos');
+  } catch (_) {
+    baseDir = app.getPath('documents');
+  }
+  const recDir = path.join(baseDir, 'ZionCast Recordings');
+  try { fs.mkdirSync(recDir, { recursive: true }); } catch (_) {}
+  return recDir;
+}
+
+function finalizeTvRecStreamSync() {
+  if (tvRecStream) {
+    try { tvRecStream.end(); } catch (_) {}
+    tvRecStream = null;
+  }
+}
+
+app.on('before-quit', () => {
+  finalizeTvRecStreamSync();
+});
+
+ipcMain.handle('tv-rec-get-source', async (event, opts = {}) => {
+  try {
+    const recordingsDir = getTvRecordingsDir();
+    if ((!displayWindow || displayWindow.isDestroyed()) && opts && opts.autoOpenDisplay) {
+      launchDisplayWindow(opts.displayId || null);
+      await new Promise(r => setTimeout(r, 450));
+    }
+    if (!displayWindow || displayWindow.isDestroyed()) {
+      return { ok: false, needsDisplay: true, recordingsDir };
+    }
+    // Use Chromium WebContents compositor capture ('tab') — captures Display 2 directly from GPU
+    // with zero Windows WGC 0-byte bugs, zero overlapping windows, and zero cursor/taskbar leaks!
+    let sourceId = '';
+    let mediaSource = 'tab';
+    if (displayWindow.webContents && typeof displayWindow.webContents.getMediaSourceId === 'function') {
+      sourceId = displayWindow.webContents.getMediaSourceId(event.sender);
+      mediaSource = 'tab';
+    } else if (typeof displayWindow.getMediaSourceId === 'function') {
+      sourceId = displayWindow.getMediaSourceId();
+      mediaSource = 'desktop';
+    }
+    if (!sourceId) {
+      return { ok: false, error: 'Could not obtain Live TV window capture source.', recordingsDir };
+    }
+    return { ok: true, sourceId, mediaSource, recordingsDir };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('tv-rec-start', async (_event, opts = {}) => {
+  try {
+    finalizeTvRecStreamSync();
+    const recordingsDir = getTvRecordingsDir();
+    const now = new Date();
+    const pad2 = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
+    const ext = (opts && opts.ext === 'mp4') ? 'mp4' : 'webm';
+    const rawPrefix = String((opts && opts.prefix) || 'ZionCast-Service').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'ZionCast-Service';
+    tvRecFileName = `${rawPrefix}-${stamp}.${ext}`;
+    tvRecFilePath = path.join(recordingsDir, tvRecFileName);
+    tvRecBytes = 0;
+    tvRecStartedAt = Date.now();
+    tvRecStream = fs.createWriteStream(tvRecFilePath);
+    tvRecStream.on('error', (err) => {
+      console.warn('[TV Recorder Write Error]', err.message);
+    });
+    return { ok: true, filePath: tvRecFilePath, fileName: tvRecFileName, recordingsDir };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('tv-rec-chunk', async (_event, chunkData) => {
+  try {
+    if (!tvRecStream || !chunkData) return { ok: false, bytes: tvRecBytes };
+    const buf = Buffer.isBuffer(chunkData)
+      ? chunkData
+      : (chunkData instanceof Uint8Array ? Buffer.from(chunkData) : Buffer.from(new Uint8Array(chunkData)));
+    if (buf.length > 0) {
+      tvRecStream.write(buf);
+      tvRecBytes += buf.length;
+    }
+    return { ok: true, bytes: tvRecBytes };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err), bytes: tvRecBytes };
+  }
+});
+
+ipcMain.handle('tv-rec-stop', async () => {
+  try {
+    const filePath = tvRecFilePath;
+    const fileName = tvRecFileName;
+    const bytes = tvRecBytes;
+    const durationSec = tvRecStartedAt ? Math.max(0, Math.round((Date.now() - tvRecStartedAt) / 1000)) : 0;
+    if (tvRecStream) {
+      const s = tvRecStream;
+      tvRecStream = null;
+      await new Promise((resolve) => {
+        try { s.end(() => resolve()); } catch (_) { resolve(); }
+      });
+    }
+    tvRecStartedAt = 0;
+    return { ok: true, filePath, fileName, bytes, durationSec };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('tv-rec-list', async () => {
+  try {
+    const recordingsDir = getTvRecordingsDir();
+    const entries = fs.readdirSync(recordingsDir)
+      .filter(f => /\.(webm|mp4|mkv)$/i.test(f))
+      .map(f => {
+        const full = path.join(recordingsDir, f);
+        let st = { size: 0, mtimeMs: 0 };
+        try { st = fs.statSync(full); } catch (_) {}
+        return { fileName: f, filePath: full, sizeBytes: st.size, mtimeMs: st.mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, 12);
+    return { ok: true, recordingsDir, files: entries };
+  } catch (err) {
+    return { ok: false, recordingsDir: '', files: [], error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('tv-rec-open-folder', async (_event, filePath = '') => {
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      shell.showItemInFolder(filePath);
+      return { ok: true };
+    }
+    const dir = getTvRecordingsDir();
+    await shell.openPath(dir);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
   }
 });

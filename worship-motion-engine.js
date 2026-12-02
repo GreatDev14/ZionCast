@@ -35,7 +35,207 @@
     const id = bgId || 'celestial-clouds';
     const particles = Array.isArray(particlePool) ? particlePool : null;
 
-    if (id === 'ss-ember-glow') {
+    if (id === 'praise-stage-beams') {
+      // High-Energy Praise: Sweeping Concert Stage Spotlights (Magenta, Cyan & Gold) over deep indigo LED wall
+      const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, h * 0.05, w * 0.5, h * 0.5, w * 0.78);
+      bg.addColorStop(0, '#1e1042');
+      bg.addColorStop(0.55, '#0c0624');
+      bg.addColorStop(1, '#03020d');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const beamColors = [
+        ['rgba(236, 72, 153, 0.34)', 'rgba(236, 72, 153, 0)'],
+        ['rgba(34, 211, 238, 0.32)', 'rgba(34, 211, 238, 0)'],
+        ['rgba(250, 204, 21, 0.28)', 'rgba(250, 204, 21, 0)'],
+        ['rgba(168, 85, 247, 0.34)', 'rgba(168, 85, 247, 0)'],
+        ['rgba(56, 189, 248, 0.3)', 'rgba(56, 189, 248, 0)']
+      ];
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 5; i++) {
+        const originX = w * (0.1 + i * 0.2);
+        const originY = -h * 0.05;
+        const sweep = Math.sin(animTime * (1.8 + i * 0.35) + i * 1.4) * (w * 0.38);
+        const endX = originX + sweep;
+        const beamW = w * (0.09 + 0.03 * Math.sin(animTime * 2.2 + i));
+        const grad = ctx.createLinearGradient(originX, originY, endX, h * 1.05);
+        grad.addColorStop(0, beamColors[i][0]);
+        grad.addColorStop(0.75, beamColors[i][0].replace(/0\.\d+\)/, '0.09)'));
+        grad.addColorStop(1, beamColors[i][1]);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(originX - beamW * 0.18, originY);
+        ctx.lineTo(originX + beamW * 0.18, originY);
+        ctx.lineTo(endX + beamW, h * 1.05);
+        ctx.lineTo(endX - beamW, h * 1.05);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Subtle rhythmic pulse glow at bottom stage edge
+      const pulse = 0.14 + 0.09 * Math.sin(animTime * 3.6);
+      const stageGlow = ctx.createRadialGradient(w * 0.5, h * 1.02, h * 0.04, w * 0.5, h * 0.95, w * 0.6);
+      stageGlow.addColorStop(0, `rgba(236, 72, 153, ${pulse})`);
+      stageGlow.addColorStop(0.5, `rgba(34, 211, 238, ${pulse * 0.6})`);
+      stageGlow.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = stageGlow;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    } else if (id === 'praise-gold-celebration') {
+      // High-Energy Praise: Celebration Gold Confetti Sparks & Joyful Amber Starbursts
+      const bg = ctx.createLinearGradient(0, 0, w, h);
+      bg.addColorStop(0, '#1c0f02');
+      bg.addColorStop(0.5, '#3b1d05');
+      bg.addColorStop(1, '#120802');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const cx = w * 0.5 + Math.sin(animTime * 1.2) * w * 0.06;
+      const cy = h * 0.5 + Math.cos(animTime * 1.0) * h * 0.05;
+      const bloom = ctx.createRadialGradient(cx, cy, h * 0.03, cx, cy, w * 0.65);
+      bloom.addColorStop(0, `rgba(251, 191, 36, ${0.28 + 0.08 * Math.sin(animTime * 3.2)})`);
+      bloom.addColorStop(0.45, 'rgba(217, 119, 6, 0.14)');
+      bloom.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = bloom;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 64; i++) {
+        const seed = (i * 73.13) % 100;
+        const speed = 55 + (i % 6) * 22;
+        const px = ((w * seed / 100) + Math.sin(animTime * (1.5 + (i % 4) * 0.4) + i) * w * 0.05 + w) % w;
+        const py = h - (((animTime * speed + i * 29) % (h + 60)) - 30);
+        const r = (i % 5 === 0) ? (3.5 + (i % 3) * 1.8) : (1.4 + (i % 3) * 0.8);
+        const twinkle = 0.4 + 0.6 * Math.abs(Math.sin(animTime * 4.2 + i));
+        const g = ctx.createRadialGradient(px, py, 0, px, py, r * 3.4);
+        g.addColorStop(0, `rgba(254, 240, 138, ${twinkle})`);
+        g.addColorStop(0.4, `rgba(245, 158, 11, ${twinkle * 0.5})`);
+        g.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(px, py, r * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (id === 'praise-electric-waves') {
+      // High-Energy Praise: Fast Neon Cyan, Violet & Hot-Pink Soundwave Ribbons
+      const bg = ctx.createLinearGradient(0, 0, w, h);
+      bg.addColorStop(0, '#090420');
+      bg.addColorStop(0.5, '#170a3b');
+      bg.addColorStop(1, '#041226');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const wavePalette = [
+        'rgba(34, 211, 238, 0.42)',
+        'rgba(244, 114, 182, 0.38)',
+        'rgba(168, 85, 247, 0.38)',
+        'rgba(56, 189, 248, 0.34)',
+        'rgba(251, 191, 36, 0.26)'
+      ];
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let k = 0; k < 5; k++) {
+        ctx.beginPath();
+        const baseY = h * (0.24 + k * 0.13);
+        const amp = h * (0.06 + (k % 2) * 0.035);
+        for (let x = 0; x <= w; x += Math.max(12, Math.floor(w / 48))) {
+          const y = baseY
+            + Math.sin(x * 0.007 + animTime * (2.6 + k * 0.4) + k * 1.2) * amp
+            + Math.cos(x * 0.013 - animTime * 1.9 + k) * (amp * 0.45);
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = wavePalette[k];
+        ctx.lineWidth = Math.max(2, h * 0.007);
+        ctx.stroke();
+
+        // Soft ribbon fill glow below wave
+        ctx.lineTo(w, h);
+        ctx.lineTo(0, h);
+        ctx.closePath();
+        const fillG = ctx.createLinearGradient(0, baseY - amp, 0, baseY + h * 0.25);
+        fillG.addColorStop(0, wavePalette[k].replace(/0\.\d+\)/, '0.11)'));
+        fillG.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = fillG;
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (id === 'praise-prism-burst') {
+      // High-Energy Praise: Jubilee Rotating Sunburst Rays & Harmonic Rings
+      const bg = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.04, w * 0.5, h * 0.5, w * 0.78);
+      bg.addColorStop(0, '#3b0764');
+      bg.addColorStop(0.45, '#1e0b38');
+      bg.addColorStop(1, '#070312');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const rayCount = 16;
+      const maxR = Math.hypot(w, h) * 0.65;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < rayCount; i++) {
+        const a0 = (i / rayCount) * Math.PI * 2 + animTime * 0.45;
+        const a1 = a0 + (Math.PI / rayCount) * 0.55;
+        const hue = i % 3 === 0 ? 'rgba(251, 146, 60, 0.2)' : (i % 3 === 1 ? 'rgba(236, 72, 153, 0.18)' : 'rgba(250, 204, 21, 0.16)');
+        const rg = ctx.createRadialGradient(cx, cy, h * 0.02, cx, cy, maxR);
+        rg.addColorStop(0, hue);
+        rg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, maxR, a0, a1);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Expanding harmonic praise rings
+      for (let rIdx = 0; rIdx < 3; rIdx++) {
+        const phase = ((animTime * 0.55 + rIdx * 0.33) % 1);
+        const radius = phase * Math.max(w, h) * 0.62;
+        const alpha = (1 - phase) * 0.34;
+        ctx.strokeStyle = rIdx % 2 === 0 ? `rgba(251, 191, 36, ${alpha})` : `rgba(244, 114, 182, ${alpha})`;
+        ctx.lineWidth = Math.max(2, h * 0.005);
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (id === 'praise-kingdom-fire') {
+      // High-Energy Praise: Kinetic Crimson, Molten Gold & Orange Flame Dance
+      const bg = ctx.createLinearGradient(0, h, 0, 0);
+      bg.addColorStop(0, '#450a0a');
+      bg.addColorStop(0.45, '#1f0708');
+      bg.addColorStop(1, '#090205');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let f = 0; f < 6; f++) {
+        const fx = w * (0.1 + f * 0.16) + Math.sin(animTime * (2.2 + f * 0.3) + f) * w * 0.07;
+        const fy = h * (0.78 + Math.cos(animTime * 2.5 + f) * 0.08);
+        const rad = w * (0.22 + 0.05 * Math.sin(animTime * 3.1 + f));
+        const fg = ctx.createRadialGradient(fx, fy, rad * 0.05, fx, fy, rad);
+        fg.addColorStop(0, f % 2 === 0 ? 'rgba(251, 146, 60, 0.36)' : 'rgba(239, 68, 68, 0.34)');
+        fg.addColorStop(0.5, 'rgba(234, 88, 12, 0.14)');
+        fg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = fg;
+        ctx.fillRect(0, 0, w, h);
+      }
+      for (let i = 0; i < 48; i++) {
+        const px = ((i * 89) % 100) / 100 * w + Math.sin(animTime * 2.8 + i) * w * 0.03;
+        const py = h - ((animTime * (75 + (i % 5) * 24) + i * 33) % (h + 40));
+        const r = 1.6 + (i % 3) * 1.1;
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(254, 215, 170, 0.78)' : 'rgba(251, 146, 60, 0.72)';
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (id === 'ss-ember-glow') {
       // SundayScreens Aesthetic: Warm Ember Glow Sanctuary + Anamorphic Light Streaks + Bokeh Embers
       const bg = ctx.createRadialGradient(w * 0.5, h * 0.72, h * 0.04, w * 0.5, h * 0.52, w * 0.75);
       bg.addColorStop(0, '#5c1d0c');

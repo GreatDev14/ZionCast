@@ -576,6 +576,12 @@
             }
           };
           pc.ontrack = (trkEv) => {
+            try {
+              if (trkEv.receiver) {
+                if ('playoutDelayHint' in trkEv.receiver) trkEv.receiver.playoutDelayHint = 0.05;
+                if ('jitterBufferTarget' in trkEv.receiver) trkEv.receiver.jitterBufferTarget = 50;
+              }
+            } catch (_) {}
             const stream = (trkEv.streams && trkEv.streams[0]) ? trkEv.streams[0] : new MediaStream([trkEv.track]);
             if (trkEv.track) {
               trkEv.track.onended = triggerRelayRecover;
@@ -899,6 +905,12 @@
         if (offlineWcamPc !== pc || offlineWcamSlot !== cleanSlot) return;
         gotLiveTrack = true;
         if (offerWatchdog) { clearTimeout(offerWatchdog); offerWatchdog = null; }
+        try {
+          if (ev.receiver) {
+            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.05;
+            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 50;
+          }
+        } catch (_) {}
         const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
         const isLiveRightNow = state.cameraEnabled && state.cameraMode !== 'none' && String(state.cameraDeviceId || '') === `wcam-offline:${cleanSlot}`;
         if (isLiveRightNow) {

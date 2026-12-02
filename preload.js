@@ -54,11 +54,14 @@ contextBridge.exposeInMainWorld('zionApi', {
 
   // In-app Updates & External Links
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+  getSongSearchApiKeyStatus: () => ipcRenderer.invoke('get-song-search-api-key-status'),
+  saveSongSearchApiKey: (apiKey) => ipcRenderer.invoke('save-song-search-api-key', apiKey),
+  searchSongsOnline: (query) => ipcRenderer.invoke('search-songs-online', query),
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
   // Google Meet Crew Comms & QR Helper APIs
   launchMeetAppWindow: (url) => ipcRenderer.invoke('launch-meet-app-window', url),
   generateQrDataUrl: (text) => ipcRenderer.invoke('generate-qr-data-url', text),
-  getVersion: () => '1.7.6',
+  getVersion: () => '1.7.7',
 
   // Mobile Wi-Fi Remote Control APIs
   getRemoteInfo: (preferredIp = null) => ipcRenderer.invoke('get-remote-info', preferredIp),
@@ -71,6 +74,14 @@ contextBridge.exposeInMainWorld('zionApi', {
   launchStageDisplay: () => ipcRenderer.invoke('launch-stage-display'),
   closeStageDisplay: () => ipcRenderer.invoke('close-stage-display'),
   getStageDisplayStatus: () => ipcRenderer.invoke('get-stage-display-status'),
+
+  // Live TV Output Service Recorder APIs
+  tvRecGetSource: (opts) => ipcRenderer.invoke('tv-rec-get-source', opts),
+  tvRecStart: (opts) => ipcRenderer.invoke('tv-rec-start', opts),
+  tvRecChunk: (chunk) => ipcRenderer.invoke('tv-rec-chunk', chunk),
+  tvRecStop: () => ipcRenderer.invoke('tv-rec-stop'),
+  tvRecList: () => ipcRenderer.invoke('tv-rec-list'),
+  tvRecOpenFolder: (filePath) => ipcRenderer.invoke('tv-rec-open-folder', filePath),
 
   // Platform
   platform: process.platform

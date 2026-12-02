@@ -68,9 +68,13 @@
         <button id="btn-open-pads-modal" class="btn-header-neutral" title="Ambient Worship Pad Player">
           <span>Pads</span>
         </button>
+        <button id="btn-open-record-modal" class="btn-header-neutral" title="Record Live TV Output (Lyrics, Cameras, Videos &amp; Graphics)">
+          <span class="mini-dot rec-dot" id="tv-rec-header-dot"></span>
+          <span id="tv-rec-header-label">Record</span>
+        </button>
         <button id="btn-check-updates" class="btn-header-neutral btn-version-pill" title="Check GitHub for latest ZionCast updates">
           <span id="update-badge-icon">🔄</span>
-          <span id="update-badge-text">v1.7.6</span>
+          <span id="update-badge-text">v1.7.7</span>
         </button>
       </div>
     </div>
@@ -195,7 +199,14 @@
       <!-- TAB 1: SONGS -->
       <div id="tab-songs" class="tab-pane-content active">
         <div class="search-bar-wrap">
-          <input type="text" id="songs-search-input" class="input-search" placeholder="Search worship songs, lyrics, author...">
+          <input type="text" id="songs-search-input" class="input-search" placeholder="Type a gospel song title or artist...">
+          <button id="btn-search-songs-online" class="btn-icon-action" type="button" style="width: auto; padding: 0 9px; gap: 5px; white-space: nowrap;" title="Search the web for this song inside ZionCast">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
+            <span>Search</span>
+          </button>
+          <button id="btn-song-search-settings" class="btn-icon-action" type="button" title="Configure in-app web search API key" aria-label="Configure in-app web search API key">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"></circle><path d="m21 2-9.6 9.6M15.5 7.5l3 3M18.5 4.5l3 3"></path></svg>
+          </button>
           <button id="btn-add-song-modal" class="btn-icon-action" title="Create New Song">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
           </button>
@@ -327,6 +338,7 @@
         </div>
         <div id="themes-filter-bar" class="themes-filter-bar">
           <button class="theme-filter-pill active" type="button" data-theme-filter="all">All</button>
+          <button class="theme-filter-pill" type="button" data-theme-filter="praise">⚡ Praise</button>
           <button class="theme-filter-pill" type="button" data-theme-filter="sundayscreens">SundayScreens Style</button>
           <button class="theme-filter-pill" type="button" data-theme-filter="videos">Video Loops</button>
           <button class="theme-filter-pill" type="button" data-theme-filter="classic">Classic</button>
@@ -1034,10 +1046,18 @@ Light in the darkness, my God, that is who You are"></textarea>
       </div>
       <div class="modal-body">
         <p style="font-size: 0.8rem; color: var(--text-dim);">
-          Paste OpenLP export format, CCLI song sheets, or raw lyrics with verse labels (Verse 1, Chorus, etc.)
+          Search for a song, get its lyrics from a source your church is authorized to use, then paste them below. ZionCast separates sections marked Verse, Chorus, Stanza, Pre-Chorus, Bridge, and similar labels.
         </p>
         <div class="form-group">
-          <label class="form-label">Paste Raw Song Text or OpenLP Format</label>
+          <label class="form-label" for="import-song-title">Song Title</label>
+          <input id="import-song-title" class="form-input" type="text" placeholder="e.g. Amazing Grace">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="import-song-author">Artist / Author (optional)</label>
+          <input id="import-song-author" class="form-input" type="text" placeholder="e.g. John Newton">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="import-raw-text">Paste Lyrics or OpenLP Format</label>
           <textarea id="import-raw-text" class="form-textarea" style="min-height: 220px;" placeholder="Title: Amazing Grace
 Author: John Newton
 
@@ -1054,6 +1074,30 @@ My chains are gone, I've been set free..."></textarea>
       <div class="modal-footer">
         <button class="btn-secondary" data-close="modal-import">Cancel</button>
         <button id="btn-parse-import" class="btn-primary">Parse & Import into Library</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-song-search-settings" class="modal-overlay">
+    <div class="modal-container" style="width: 520px;">
+      <div class="modal-header">
+        <span class="modal-title">In-App Web Search Setup</span>
+        <button class="modal-close-btn" data-close="modal-song-search-settings">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 0.8rem; color: var(--text-dim);">
+          Add a Brave Search API key to show web results directly in ZionCast. The key is encrypted and stored on this device. Select a result to open its source, then paste authorized lyrics into Import.
+        </p>
+        <button id="btn-get-brave-search-api-key" class="btn-secondary" type="button" style="margin-bottom: 12px;">Get a Brave Search API key</button>
+        <div class="form-group">
+          <label class="form-label" for="song-search-api-key">Brave Search API Key</label>
+          <input id="song-search-api-key" class="form-input" type="password" autocomplete="new-password" placeholder="Paste your API key">
+        </div>
+        <div id="song-search-api-status" role="status" style="font-size: 0.76rem; color: var(--text-dim);"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close="modal-song-search-settings">Cancel</button>
+        <button id="btn-save-song-search-api-key" class="btn-primary">Save Key Securely</button>
       </div>
     </div>
   </div>
@@ -1378,7 +1422,7 @@ My chains are gone, I've been set free..."></textarea>
       <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px;">
         <div id="update-modal-banner" style="padding: 12px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: var(--radius-sm);">
           <div style="font-weight: 800; font-size: 0.95rem; color: var(--accent-gold);" id="update-modal-title">Checking for updates...</div>
-          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.6</div>
+          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.7</div>
         </div>
         <div id="update-modal-notes-wrap" style="display: none;">
           <label class="form-label" style="margin-bottom: 4px;">What's New in this Release:</label>
@@ -1664,7 +1708,7 @@ My chains are gone, I've been set free..."></textarea>
           </div>
           <div>
             <div class="pads-studio-title">Worship Audio Console</div>
-            <div class="pads-studio-sub">Ambient Sanctuary Pads &amp; Pure Instrumentals • Zero Vocals</div>
+            <div class="pads-studio-sub">Ambient Pads, Praise Loops, Instrumentals &amp; Non-Stop Worship Mixes</div>
           </div>
         </div>
         <button class="modal-close-btn" data-close="modal-pads" title="Close">&times;</button>
@@ -1715,7 +1759,15 @@ My chains are gone, I've been set free..."></textarea>
           </button>
           <button id="btn-pad-tab-naija" type="button" class="pad-mode-tab">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
-            Nigerian Worship Instrumentals <span class="pad-tab-count">13</span>
+            Instrumentals <span class="pad-tab-count">13</span>
+          </button>
+          <button id="btn-pad-tab-praise" type="button" class="pad-mode-tab">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            Praise Loops <span class="pad-tab-count">5</span>
+          </button>
+          <button id="btn-pad-tab-worship-mix" type="button" class="pad-mode-tab">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"></path><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path></svg>
+            Worship Mix <span class="pad-tab-count">5</span>
           </button>
         </div>
 
@@ -1766,6 +1818,20 @@ My chains are gone, I've been set free..."></textarea>
             <!-- Populated dynamically by renderer.js -->
           </div>
         </div>
+
+        <!-- TAB 3: 5 Verified African & Church Praise Drum/Groove Audio Loops -->
+        <div id="pad-panel-praise" style="display: none; flex-direction: column; gap: 8px;">
+          <div id="praise-loops-grid" class="naija-inst-list">
+            <!-- Populated dynamically by renderer.js -->
+          </div>
+        </div>
+
+        <!-- TAB 4: 5 Verified Non-Stop Gospel Worship Mixes -->
+        <div id="pad-panel-worship-mix" style="display: none; flex-direction: column; gap: 8px;">
+          <div id="worship-mix-grid" class="naija-inst-list">
+            <!-- Populated dynamically by renderer.js -->
+          </div>
+        </div>
         <iframe id="pad-yt-audio-frame" src="about:blank" allow="autoplay; encrypted-media" referrerpolicy="strict-origin-when-cross-origin" style="position: fixed; left: -9999px; top: -9999px; width: 240px; height: 135px; opacity: 0; pointer-events: none; border: 0;"></iframe>
 
         <!-- Unified Master Output Footer Bar -->
@@ -1778,6 +1844,88 @@ My chains are gone, I've been set free..."></textarea>
           <div style="display: flex; align-items: center; gap: 8px;">
             <button id="btn-pad-stop" class="pads-stop-btn" type="button">Fade Out</button>
             <button class="pads-done-btn" type="button" data-close="modal-pads">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 13. Live TV Service Output Recorder Modal -->
+  <div id="modal-tv-record" class="modal-overlay">
+    <div class="modal-container pads-studio-modal" style="width: 560px !important;">
+      <div class="pads-studio-header">
+        <div class="pads-studio-title-group">
+          <div class="pads-studio-icon" style="background: rgba(239, 68, 68, 0.16); color: #f87171; border-color: rgba(239, 68, 68, 0.35);">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"></circle></svg>
+          </div>
+          <div>
+            <div class="pads-studio-title">Live TV Service Recorder</div>
+            <div class="pads-studio-sub">Captures everything displayed on TV (Cameras, Lyrics, Scriptures, Media &amp; Banners)</div>
+          </div>
+        </div>
+        <button class="modal-close-btn" data-close="modal-tv-record" title="Close">&times;</button>
+      </div>
+
+      <div class="pads-studio-body" style="gap: 14px;">
+        <!-- Live Recording Status Deck -->
+        <div id="tv-rec-status-deck" class="tv-rec-status-deck">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span id="tv-rec-live-dot" class="tv-rec-live-dot"></span>
+              <div>
+                <div id="tv-rec-state-label" style="font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; color: #94a3b8; text-transform: uppercase;">READY TO RECORD</div>
+                <div id="tv-rec-filename" style="font-size: 0.85rem; font-weight: 600; color: #e2e8f0; margin-top: 2px;">Streams directly to disk — safe for 3+ hour services</div>
+              </div>
+            </div>
+            <div style="text-align: right;">
+              <div id="tv-rec-timer" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.35rem; font-weight: 800; color: #f8fafc; letter-spacing: 0.04em;">00:00:00</div>
+              <div id="tv-rec-size" style="font-size: 0.72rem; font-weight: 700; color: #94a3b8;">0.0 MB saved</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Settings Grid -->
+        <div class="pads-select-row">
+          <div class="form-group" style="margin: 0;">
+            <label class="pads-field-lbl">Video Quality</label>
+            <select id="tv-rec-quality" class="select-custom pads-studio-select">
+              <option value="720p" selected>720p HD • 3.5 Mbps (Recommended for 2+ hr)</option>
+              <option value="1080p">1080p Full HD • 6.0 Mbps (Broadcast Sharp)</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin: 0;">
+            <label class="pads-field-lbl">Audio Source (Church Mixer / Mic)</label>
+            <select id="tv-rec-audio-source" class="select-custom pads-studio-select">
+              <option value="default" selected>Default Mic / USB Mixer (Auto-Fallback)</option>
+              <option value="none">No Audio (Video Only)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Primary Transport Controls -->
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <button id="btn-tv-rec-start" type="button" class="tv-rec-btn-primary" style="flex: 1;">
+            <span>⏺</span> Start Recording TV Output
+          </button>
+          <button id="btn-tv-rec-pause" type="button" class="tv-rec-btn-secondary" style="display: none;">
+            ⏸ Pause
+          </button>
+          <button id="btn-tv-rec-stop" type="button" class="tv-rec-btn-stop" style="display: none;">
+            ⏹ Stop &amp; Save
+          </button>
+          <button id="btn-tv-rec-open-folder" type="button" class="tv-rec-btn-secondary" title="Open ZionCast Recordings folder">
+            📁 Folder
+          </button>
+        </div>
+
+        <!-- Save Path & Recent Recordings -->
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span class="pads-field-lbl" style="margin: 0;">RECENT RECORDINGS</span>
+            <span id="tv-rec-dir-label" style="font-size: 0.68rem; color: #64748b; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Videos\ZionCast Recordings</span>
+          </div>
+          <div id="tv-rec-recent-list" class="naija-inst-list" style="max-height: 165px;">
+            <div style="font-size: 0.78rem; color: #64748b; padding: 12px; text-align: center;">No recordings saved yet. Click Start Recording above.</div>
           </div>
         </div>
       </div>

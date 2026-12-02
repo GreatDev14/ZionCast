@@ -350,6 +350,7 @@
   const tabPanes = document.querySelectorAll('.tab-pane-content');
   const songsListContainer = document.getElementById('songs-list-container');
   const songsSearchInput = document.getElementById('songs-search-input');
+  let onlineSongSearchRequestId = 0;
   const customSlidesList = document.getElementById('custom-slides-list');
   const customSearchInput = document.getElementById('custom-search-input');
 
@@ -1567,6 +1568,12 @@
     pc.ontrack = (ev) => {
       if (offlineControlWcamPcs.get(cleanSlot) !== pc) return;
       if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
+      try {
+        if (ev.receiver) {
+          if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.05;
+          if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 50;
+        }
+      } catch (_) {}
       const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
       offlineControlWcamStreams.set(cleanSlot, stream);
       attachOfflineStreamToActiveTargets(cleanSlot, stream);
@@ -1626,7 +1633,7 @@
 
     try {
       const offer = await pc.createOffer({ offerToReceiveVideo: true });
-      const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 5500, 800, 2200) });
+      const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 3800, 300, 1500) });
       await pc.setLocalDescription(boostedOffer);
       await sendControlCamSignal({
         type: 'offer',
@@ -1732,9 +1739,10 @@
     }
   }
 
-  // Poll incoming offline WebRTC resolution & bitrate cleanly for camera grid diagnostics
+  // Poll incoming offline WebRTC resolution, bitrate & frozen-stream watchdog (runs on ALL tabs while wireless cams are active!)
   setInterval(async () => {
-    if (!state.cameraDisplaySectionOpen || offlineControlWcamPcs.size === 0) return;
+    if (offlineControlWcamPcs.size === 0) return;
+    const now = Date.now();
     for (const [slot, pc] of offlineControlWcamPcs.entries()) {
       if (!pc || pc.connectionState === 'closed') continue;
       try {
@@ -1747,14 +1755,30 @@
             bytes = r.bytesReceived || bytes;
           }
         });
-        const prev = pc.__lastRxStats || { bytes: 0, ts: Date.now() };
-        const dt = Math.max(0.5, (Date.now() - prev.ts) / 1000);
+        const prev = pc.__lastRxStats || { bytes: 0, ts: now, stalledTicks: 0, lastRestartAt: 0 };
+        const dt = Math.max(0.5, (now - prev.ts) / 1000);
         const mbps = bytes > prev.bytes ? (((bytes - prev.bytes) * 8) / dt / 1000000).toFixed(1) : '';
-        pc.__lastRxStats = { bytes, ts: Date.now() };
-        const txt = (w && h) ? `${w}×${h}${mbps ? ` • ${mbps}M` : ''}` : 'Offline HTTPS';
-        offlineControlWcamStats.set(slot, txt);
-        const badgeEl = document.querySelector(`.camera-card[data-device-id="wcam-offline:${slot}"] .camera-type-badge`);
-        if (badgeEl) badgeEl.textContent = txt;
+        const st = pc.iceConnectionState || pc.connectionState || '';
+        const isFlowing = bytes > prev.bytes;
+        const stalledTicks = isFlowing ? 0 : ((st === 'connected' || st === 'completed' || st === 'disconnected') ? (prev.stalledTicks || 0) + 1 : 0);
+        pc.__lastRxStats = { bytes, ts: now, stalledTicks, lastRestartAt: prev.lastRestartAt || 0 };
+
+        if (state.cameraDisplaySectionOpen) {
+          const txt = (w && h) ? `${w}×${h}${mbps ? ` • ${mbps}M` : ''}` : 'Offline HTTPS';
+          offlineControlWcamStats.set(slot, txt);
+          const badgeEl = document.querySelector(`.camera-card[data-device-id="wcam-offline:${slot}"] .camera-type-badge`);
+          if (badgeEl) badgeEl.textContent = txt;
+        }
+
+        // Auto-heal zombie/frozen WebRTC feeds (0 bytes for 7.5s while phone is still registered)
+        const stillListed = (state.offlineWirelessCams || []).some(c => String(c.slot) === String(slot));
+        if (stillListed && stalledTicks >= 3 && (now - (prev.lastRestartAt || 0)) > 10000) {
+          pc.__lastRxStats.lastRestartAt = now;
+          pc.__lastRxStats.stalledTicks = 0;
+          if (offlineControlWcamPcs.get(slot) === pc) {
+            startControlOfflineWcamPeer(slot, true);
+          }
+        }
       } catch (_) {}
     }
   }, 2500);
@@ -4262,6 +4286,188 @@
   // =========================================================================
   // 9. LIBRARY RENDERING & CRUD (Songs, Scriptures, Custom)
   // =========================================================================
+  function buildSongFromOnlineLyrics(title, artist, rawLyrics) {
+    const cleanText = String(rawLyrics || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*/g, '')
+      .trim();
+
+    // Check if lyrics already contain section headers like [Verse 1], Chorus:, etc.
+    const hasSectionHeaders = /^(?:\[?\s*(?:verse|chorus|pre-?chorus|bridge|tag|outro|intro|refrain|stanza|vamp|ending)\b[^\n]*\]?:?)$/im.test(cleanText);
+    if (hasSectionHeaders) {
+      const parsed = parseOpenLPLyrics(cleanText);
+      parsed.title = title || parsed.title || 'Untitled Worship Song';
+      parsed.author = artist || parsed.author || '';
+      return parsed;
+    }
+
+    // Split by blank lines into stanzas, and chunk long stanzas (>6 lines) into 4-line readable TV slides
+    const rawBlocks = cleanText.split(/\n\s*\n+/).map(b => b.trim()).filter(Boolean);
+    const slides = [];
+    let slideNum = 1;
+    rawBlocks.forEach((block) => {
+      const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
+      if (lines.length <= 6) {
+        slides.push({ label: `Verse ${slideNum++}`, body: lines.join('\n') });
+      } else {
+        for (let i = 0; i < lines.length; i += 4) {
+          slides.push({ label: `Slide ${slideNum++}`, body: lines.slice(i, i + 4).join('\n') });
+        }
+      }
+    });
+
+    if (slides.length === 0) {
+      slides.push({ label: 'Verse 1', body: cleanText });
+    }
+
+    return {
+      id: `song-online-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: title || 'Untitled Worship Song',
+      author: artist || '',
+      ccli: '',
+      slides
+    };
+  }
+
+  function renderOnlineSongSearchMessage(message, isError = false) {
+    songsListContainer.innerHTML = '';
+    const card = document.createElement('div');
+    card.className = 'lib-item-card';
+    card.style.cursor = 'default';
+    card.textContent = message;
+    if (isError) card.style.color = 'var(--accent-red)';
+    songsListContainer.appendChild(card);
+  }
+
+  function renderOnlineSongSearchResults(query, results) {
+    songsListContainer.innerHTML = '';
+    const header = document.createElement('div');
+    header.className = 'lib-item-card';
+    header.style.cursor = 'default';
+    header.style.borderColor = 'rgba(56, 189, 248, 0.35)';
+    header.style.background = 'rgba(56, 189, 248, 0.08)';
+    header.innerHTML = `
+      <div class="lib-item-header">
+        <span class="lib-item-title" style="color: #38bdf8;">🌐 Online Song Results</span>
+        <button class="btn-mini btn-back-song-lib" type="button">← Library</button>
+      </div>
+      <div class="lib-item-preview">Query: "${escapeHtml(query)}" • ${results.length} match${results.length === 1 ? '' : 'es'}</div>
+      <div class="lib-item-actions" style="margin-top: 4px;">
+        <button class="btn-mini btn-google-lyrics-fallback" type="button" style="color: #fbbf24; border-color: rgba(245,158,11,0.4);">🔎 Google Lyrics &amp; Paste</button>
+      </div>
+    `;
+    header.querySelector('.btn-back-song-lib')?.addEventListener('click', () => {
+      renderSongsList(songsSearchInput ? songsSearchInput.value : '');
+    });
+    header.querySelector('.btn-google-lyrics-fallback')?.addEventListener('click', () => {
+      const gUrl = `https://www.google.com/search?q=${encodeURIComponent(query + ' gospel song lyrics')}`;
+      if (window.zionApi && window.zionApi.openExternalUrl) window.zionApi.openExternalUrl(gUrl);
+      const titleInput = document.getElementById('import-song-title');
+      const authorInput = document.getElementById('import-song-author');
+      const lyricsInput = document.getElementById('import-raw-text');
+      if (titleInput) titleInput.value = query;
+      if (authorInput) authorInput.value = '';
+      if (lyricsInput) lyricsInput.value = '';
+      if (modalImport) modalImport.classList.add('open');
+      focusInputSafely(lyricsInput);
+    });
+    songsListContainer.appendChild(header);
+
+    if (results.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'lib-item-card';
+      empty.style.cursor = 'default';
+      empty.innerHTML = `<div style="font-size: 0.78rem; color: var(--text-muted); line-height: 1.45;">No direct lyrics found for "<strong>${escapeHtml(query)}</strong>".<br>Try adding the artist name (e.g. <em>"Way Maker Sinach"</em>), or click <strong>Google Lyrics &amp; Paste</strong> above.</div>`;
+      songsListContainer.appendChild(empty);
+      return;
+    }
+
+    results.forEach((result) => {
+      const card = document.createElement('div');
+      card.className = 'lib-item-card online-song-result-card';
+      card.style.cursor = 'default';
+
+      if (result.type === 'lyrics' && result.lyrics) {
+        const songObj = buildSongFromOnlineLyrics(result.title, result.artist, result.lyrics);
+        const firstLines = result.lyrics.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 2).join(' / ');
+
+        card.innerHTML = `
+          <div class="lib-item-header">
+            <span class="lib-item-title" style="color: var(--accent-gold);">${escapeHtml(result.title)}</span>
+            <span class="lib-item-badge" style="background: rgba(16, 185, 129, 0.18); color: #34d399;">${songObj.slides.length} slides</span>
+          </div>
+          <div class="lib-item-preview" style="color: #93c5fd; font-weight: 600;">${escapeHtml(result.artist || 'Unknown Artist')}${result.album ? ` • ${escapeHtml(result.album)}` : ''}</div>
+          <div class="lib-item-preview" style="margin-top: 2px; opacity: 0.85;">${escapeHtml(firstLines)}</div>
+          <div class="online-lyrics-full-preview" style="display: none; margin-top: 6px; padding: 8px; border-radius: 6px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.08); font-size: 0.73rem; line-height: 1.45; white-space: pre-wrap; max-height: 170px; overflow-y: auto; color: var(--text-main);"></div>
+          <div class="lib-item-actions" style="margin-top: 6px;">
+            <button type="button" class="btn-mini btn-online-add-live" style="color: #34d399; border-color: rgba(16,185,129,0.45); font-weight: 700;">⚡ Add &amp; Go Live</button>
+            <button type="button" class="btn-mini btn-online-add-lib" style="color: var(--accent-gold); border-color: rgba(245,158,11,0.4);">+ Library</button>
+            <button type="button" class="btn-mini btn-online-preview" style="color: #38bdf8;">👁️ Preview</button>
+          </div>
+        `;
+
+        const previewBox = card.querySelector('.online-lyrics-full-preview');
+        if (previewBox) previewBox.textContent = result.lyrics;
+
+        const saveOnlineSong = (goLive) => {
+          const existing = songsLibrary.find(s =>
+            s.title.toLowerCase() === songObj.title.toLowerCase() &&
+            (s.author || '').toLowerCase() === (songObj.author || '').toLowerCase()
+          );
+          const targetSong = existing || songObj;
+          if (!existing) {
+            songsLibrary.unshift(songObj);
+            saveStoredLibrary();
+          }
+          if (songsSearchInput) songsSearchInput.value = '';
+          renderSongsList('');
+          loadPresentationItem(targetSong, 'song', goLive);
+          showToast(
+            goLive
+              ? `⚡ Added "${targetSong.title}" (${targetSong.slides.length} slides) & projected LIVE`
+              : `✅ Added "${targetSong.title}" (${targetSong.slides.length} slides) to Song Library`,
+            'success'
+          );
+        };
+
+        card.querySelector('.btn-online-add-live')?.addEventListener('click', () => saveOnlineSong(true));
+        card.querySelector('.btn-online-add-lib')?.addEventListener('click', () => saveOnlineSong(false));
+        card.querySelector('.btn-online-preview')?.addEventListener('click', (ev) => {
+          if (!previewBox) return;
+          const isOpen = previewBox.style.display !== 'none';
+          previewBox.style.display = isOpen ? 'none' : 'block';
+          ev.currentTarget.textContent = isOpen ? '👁️ Preview' : '▲ Hide';
+        });
+      } else {
+        const title = document.createElement('span');
+        title.className = 'lib-item-title';
+        title.textContent = result.title;
+        const source = document.createElement('div');
+        source.className = 'lib-item-preview';
+        source.textContent = result.source;
+        const actions = document.createElement('div');
+        actions.className = 'lib-item-actions';
+        const openButton = document.createElement('button');
+        openButton.className = 'btn-mini';
+        openButton.type = 'button';
+        openButton.textContent = 'Open Source';
+        openButton.addEventListener('click', async () => {
+          try {
+            const opened = await window.zionApi.openExternalUrl(result.url);
+            if (!opened) throw new Error('Could not open this search result.');
+          } catch (error) {
+            console.error('Could not open song search result:', error);
+            showToast(error.message || 'Could not open this search result.', 'error');
+          }
+        });
+        card.append(title, source, actions);
+        actions.appendChild(openButton);
+      }
+
+      songsListContainer.appendChild(card);
+    });
+  }
+
   function renderSongsList(filter = '') {
     songsListContainer.innerHTML = '';
     const q = filter.trim().toLowerCase();
@@ -4934,7 +5140,7 @@
         backgroundPresets.forEach(p => {
           const opt = document.createElement('option');
           opt.value = p.id;
-          opt.textContent = p.category === 'SundayScreens Style' ? `✨ ${p.name}` : p.name;
+          opt.textContent = p.category === 'Praise Energy' ? `⚡ ${p.name}` : (p.category === 'SundayScreens Style' ? `✨ ${p.name}` : p.name);
           themeFormPreset.appendChild(opt);
         });
       }
@@ -4951,20 +5157,23 @@
       btn.classList.toggle('active', btn.dataset.themeFilter === activeFilter);
     });
 
-    // 1. Built-in Procedural Motion Presets (SundayScreens Style first when viewing All)
+    // 1. Built-in Procedural Motion Presets (Praise & SundayScreens Style first when viewing All)
     const sortedPresets = [
+      ...backgroundPresets.filter(p => p.category === 'Praise Energy'),
       ...backgroundPresets.filter(p => p.category === 'SundayScreens Style'),
-      ...backgroundPresets.filter(p => p.category !== 'SundayScreens Style')
+      ...backgroundPresets.filter(p => p.category !== 'SundayScreens Style' && p.category !== 'Praise Energy')
     ];
 
     sortedPresets.forEach(preset => {
       const isSS = preset.category === 'SundayScreens Style';
+      const isPraise = preset.category === 'Praise Energy';
       if (activeFilter === 'videos' || activeFilter === 'custom') return;
+      if (activeFilter === 'praise' && !isPraise) return;
       if (activeFilter === 'sundayscreens' && !isSS) return;
-      if (activeFilter === 'classic' && isSS) return;
+      if (activeFilter === 'classic' && (isSS || isPraise)) return;
 
       const card = document.createElement('div');
-      card.className = 'theme-card-preview' + (isSS ? ' ss-style-card' : '');
+      card.className = 'theme-card-preview' + ((isSS || isPraise) ? ' ss-style-card' : '');
       card.dataset.presetId = preset.id;
       card.dataset.category = preset.category || 'Built-in';
       card.title = preset.description || preset.name;
@@ -4978,10 +5187,11 @@
       card.style.alignItems = 'flex-start';
       card.style.justifyContent = 'flex-end';
       card.style.gap = '2px';
+      const catColor = isPraise ? '#f472b6' : (isSS ? '#67e8f9' : '#fde68a');
       card.innerHTML = `
         ${isCrossPreset ? '<span style="position: absolute; top: 4px; right: 8px; font-size: 1.45rem; line-height: 1; color: #fde68a; opacity: 0.85; text-shadow: 0 0 12px rgba(251, 191, 36, 0.9); pointer-events: none;">✝</span>' : ''}
         <span style="font-weight: 700; line-height: 1.15; z-index: 2;">${escapeHtml(preset.name)}</span>
-        <span style="font-size: 0.58rem; opacity: 0.9; text-transform: uppercase; letter-spacing: 0.04em; color: ${isSS ? '#67e8f9' : '#fde68a'}; z-index: 2;">${escapeHtml(preset.category || 'Built-in')}</span>
+        <span style="font-size: 0.58rem; opacity: 0.9; text-transform: uppercase; letter-spacing: 0.04em; color: ${catColor}; z-index: 2;">${escapeHtml(preset.category || 'Built-in')}</span>
       `;
 
       card.addEventListener('click', () => {
@@ -8036,6 +8246,164 @@
     }
   ];
 
+  // 5 Verified High-Energy African & Church Praise Audio Loops (Makossa, Highlife, Tungba, Drum & Percussion Grooves)
+  const PRAISE_AUDIO_LOOPS = [
+    {
+      id: 'praise-makossa-1hr',
+      ytId: 'bVbEfM2flMc',
+      title: 'High Praise Makossa Beat Loop (1Hr)',
+      style: 'African Gospel Makossa Groove • High-Energy Drums',
+      key: 'F',
+      bpm: 132,
+      badge: '132 BPM • 1Hr',
+      chords: [
+        { bass: 41, notes: [53, 57, 60, 65, 69] },
+        { bass: 46, notes: [53, 58, 62, 65, 70] },
+        { bass: 48, notes: [55, 60, 64, 67, 72] },
+        { bass: 46, notes: [53, 58, 62, 65, 70] }
+      ]
+    },
+    {
+      id: 'praise-highlife-perc',
+      ytId: 'tC6Rh899KNE',
+      title: 'Highlife Praise Loop with Percussions (1Hr)',
+      style: 'Tim Godfrey Style • Afrobeat & Church Percussions',
+      key: 'G',
+      bpm: 124,
+      badge: '124 BPM • 1Hr',
+      chords: [
+        { bass: 43, notes: [55, 59, 62, 67, 71] },
+        { bass: 48, notes: [55, 60, 64, 67, 72] },
+        { bass: 50, notes: [57, 62, 66, 69, 74] },
+        { bass: 48, notes: [55, 60, 64, 67, 72] }
+      ]
+    },
+    {
+      id: 'praise-upbeat-130bpm',
+      ytId: '-p3mwCCe8sM',
+      title: '1 Hour Upbeat Church Praise Loop (130 BPM)',
+      style: 'Ijay Skeyz • Continuous Live Praise Drum Loop',
+      key: 'C',
+      bpm: 130,
+      badge: '130 BPM • 1Hr',
+      chords: [
+        { bass: 36, notes: [52, 55, 60, 64, 67] },
+        { bass: 41, notes: [53, 57, 60, 65, 69] },
+        { bass: 43, notes: [55, 59, 62, 67, 71] },
+        { bass: 41, notes: [53, 57, 60, 65, 69] }
+      ]
+    },
+    {
+      id: 'praise-tungba-groove',
+      ytId: 'eFADmSDssC4',
+      title: 'Tungba Praise Instrumental Groove (20m)',
+      style: 'Bezalel Records • Nigerian Tungba & Talking Drum',
+      key: 'D',
+      bpm: 128,
+      badge: '128 BPM • 20m',
+      chords: [
+        { bass: 38, notes: [54, 57, 62, 66, 69] },
+        { bass: 43, notes: [55, 59, 62, 67, 71] },
+        { bass: 45, notes: [57, 61, 64, 69, 73] },
+        { bass: 43, notes: [55, 59, 62, 67, 71] }
+      ]
+    },
+    {
+      id: 'praise-smj-church-loop',
+      ytId: 'wmkBkSvJxcE',
+      title: 'SMJ High Praise Church Loop (1Hr)',
+      style: 'Logic Church High Praise • Live Band Groove',
+      key: 'E',
+      bpm: 126,
+      badge: '126 BPM • 1Hr',
+      chords: [
+        { bass: 40, notes: [56, 59, 64, 68, 71] },
+        { bass: 45, notes: [57, 61, 64, 69, 73] },
+        { bass: 47, notes: [59, 63, 66, 71, 75] },
+        { bass: 45, notes: [57, 61, 64, 69, 73] }
+      ]
+    }
+  ];
+
+  // 5 Verified Non-Stop Nigerian & Throne Room Gospel Worship Mixes
+  const WORSHIP_MIX_TRACKS = [
+    {
+      id: 'wmix-throne-room-1hr',
+      ytId: '-yWdxP2J9dg',
+      title: '1Hr Throne Room Worship Mix',
+      style: 'Sunmisola Agbebi • Dunsin Oyekan • Nathaniel Bassey',
+      key: 'E',
+      bpm: 64,
+      badge: '59m Mix',
+      chords: [
+        { bass: 40, notes: [56, 59, 64, 66, 71] },
+        { bass: 45, notes: [57, 61, 64, 68, 71] },
+        { bass: 47, notes: [59, 63, 66, 68, 71] },
+        { bass: 49, notes: [56, 61, 64, 68, 71] }
+      ]
+    },
+    {
+      id: 'wmix-deep-chants-2hr',
+      ytId: 'U3Vokwa1uBA',
+      title: '2 Hours Deep Worship & Chants Mix',
+      style: 'BBO × Dunsin Oyekan • Prophetic Worship Session',
+      key: 'G',
+      bpm: 64,
+      badge: '1h 56m Mix',
+      chords: [
+        { bass: 43, notes: [55, 59, 62, 66, 69] },
+        { bass: 36, notes: [52, 55, 59, 62, 67] },
+        { bass: 40, notes: [55, 59, 62, 64, 67] },
+        { bass: 38, notes: [50, 54, 57, 62, 66] }
+      ]
+    },
+    {
+      id: 'wmix-worthy-nonstop',
+      ytId: '-nbUNrctSE8',
+      title: 'Worthy — Non-Stop Deep Worship Mix',
+      style: 'Victor Thompson • Continuous Sanctuary Worship',
+      key: 'C',
+      bpm: 62,
+      badge: '10Hr Mix',
+      chords: [
+        { bass: 36, notes: [52, 55, 60, 62, 67] },
+        { bass: 41, notes: [53, 57, 60, 64, 67] },
+        { bass: 45, notes: [52, 55, 57, 60, 64] },
+        { bass: 43, notes: [50, 55, 59, 62, 67] }
+      ]
+    },
+    {
+      id: 'wmix-live-nigeria',
+      ytId: 'RX421bWiPko',
+      title: 'Best Nigerian Live Worship Mix',
+      style: 'Minister GUC • Ebuka Songs • Mercy Chinwo',
+      key: 'F',
+      bpm: 65,
+      badge: '1h 18m Mix',
+      chords: [
+        { bass: 41, notes: [53, 57, 60, 62, 65] },
+        { bass: 36, notes: [52, 55, 60, 64, 67] },
+        { bass: 38, notes: [53, 57, 60, 62, 65] },
+        { bass: 46, notes: [53, 58, 60, 62, 65] }
+      ]
+    },
+    {
+      id: 'wmix-bethel-80m',
+      ytId: 'E6iAoonw-lQ',
+      title: '80 Mins Nigerian Gospel Worship Mix',
+      style: 'Bethel Revival • Non-Stop Congregation Worship',
+      key: 'D',
+      bpm: 64,
+      badge: '1h 20m Mix',
+      chords: [
+        { bass: 38, notes: [54, 57, 62, 64, 69] },
+        { bass: 43, notes: [55, 59, 62, 66, 69] },
+        { bass: 45, notes: [57, 61, 64, 66, 69] },
+        { bass: 47, notes: [54, 59, 62, 66, 69] }
+      ]
+    }
+  ];
+
   class WorshipInstrumentalPlayer {
     constructor() {
       this.ctx = null;
@@ -8317,6 +8685,348 @@
 
   const worshipInstPlayer = new WorshipInstrumentalPlayer();
 
+  function initTvServiceRecorder() {
+    const btnOpenModal = document.getElementById('btn-open-record-modal');
+    const headerLabel = document.getElementById('tv-rec-header-label');
+    const modal = document.getElementById('modal-tv-record');
+    const statusDeck = document.getElementById('tv-rec-status-deck');
+    const stateLabel = document.getElementById('tv-rec-state-label');
+    const fileLabel = document.getElementById('tv-rec-filename');
+    const timerEl = document.getElementById('tv-rec-timer');
+    const sizeEl = document.getElementById('tv-rec-size');
+    const selQuality = document.getElementById('tv-rec-quality');
+    const selAudio = document.getElementById('tv-rec-audio-source');
+    const btnStart = document.getElementById('btn-tv-rec-start');
+    const btnPause = document.getElementById('btn-tv-rec-pause');
+    const btnStop = document.getElementById('btn-tv-rec-stop');
+    const btnOpenFolder = document.getElementById('btn-tv-rec-open-folder');
+    const dirLabel = document.getElementById('tv-rec-dir-label');
+    const recentList = document.getElementById('tv-rec-recent-list');
+
+    if (!btnOpenModal || !modal) return;
+
+    let recorder = null;
+    let captureVideoStream = null;
+    let captureAudioStream = null;
+    let isRecording = false;
+    let isPaused = false;
+    let elapsedMs = 0;
+    let lastTickTs = 0;
+    let timerInterval = null;
+    let chunkWriteChain = Promise.resolve();
+    let currentFileName = '';
+
+    const fmtHms = (ms) => {
+      const totalSec = Math.max(0, Math.floor(ms / 1000));
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      const p2 = n => String(n).padStart(2, '0');
+      return `${p2(h)}:${p2(m)}:${p2(s)}`;
+    };
+
+    const fmtBytes = (b) => {
+      const n = Number(b) || 0;
+      if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+      return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    };
+
+    async function refreshAudioInputs() {
+      if (!selAudio || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+      const prevVal = selAudio.value || 'default';
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter(d => d.kind === 'audioinput');
+        selAudio.innerHTML = '';
+        const optDef = document.createElement('option');
+        optDef.value = 'default';
+        optDef.textContent = 'Default Mic / USB Mixer (Auto-Fallback)';
+        selAudio.appendChild(optDef);
+        inputs.forEach((dev, idx) => {
+          if (!dev.deviceId || dev.deviceId === 'default' || dev.deviceId === 'communications') return;
+          const opt = document.createElement('option');
+          opt.value = dev.deviceId;
+          opt.textContent = dev.label || `Audio Input ${idx + 1}`;
+          selAudio.appendChild(opt);
+        });
+        const optNone = document.createElement('option');
+        optNone.value = 'none';
+        optNone.textContent = 'No Audio (Video Only)';
+        selAudio.appendChild(optNone);
+        if (Array.from(selAudio.options).some(o => o.value === prevVal)) {
+          selAudio.value = prevVal;
+        }
+      } catch (_) {}
+    }
+
+    async function refreshRecentRecordings() {
+      if (!window.zionApi || !window.zionApi.tvRecList || !recentList) return;
+      try {
+        const res = await window.zionApi.tvRecList();
+        if (res && res.recordingsDir && dirLabel) {
+          dirLabel.textContent = res.recordingsDir;
+          dirLabel.title = res.recordingsDir;
+        }
+        const files = (res && Array.isArray(res.files)) ? res.files : [];
+        if (!files.length) {
+          recentList.innerHTML = '<div style="font-size: 0.78rem; color: #64748b; padding: 12px; text-align: center;">No recordings saved yet. Click Start Recording above.</div>';
+          return;
+        }
+        recentList.innerHTML = '';
+        files.forEach((f, idx) => {
+          const row = document.createElement('div');
+          row.className = 'naija-inst-card';
+          row.style.cursor = 'default';
+          const dtStr = f.mtimeMs ? new Date(f.mtimeMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+          row.innerHTML = `
+            <span class="naija-track-num">${String(idx + 1).padStart(2, '0')}</span>
+            <span class="naija-track-main">
+              <span class="naija-inst-title">${escapeHtml(f.fileName)}</span>
+              <span class="naija-inst-meta">${fmtBytes(f.sizeBytes)}${dtStr ? ' • ' + escapeHtml(dtStr) : ''}</span>
+            </span>
+            <span class="naija-track-badges">
+              <button type="button" class="tv-rec-btn-secondary btn-rec-show-file" style="padding: 4px 10px; font-size: 0.72rem;">Show File</button>
+            </span>
+          `;
+          const btnShow = row.querySelector('.btn-rec-show-file');
+          if (btnShow) {
+            btnShow.addEventListener('click', () => {
+              if (window.zionApi && window.zionApi.tvRecOpenFolder) {
+                window.zionApi.tvRecOpenFolder(f.filePath);
+              }
+            });
+          }
+          recentList.appendChild(row);
+        });
+      } catch (_) {}
+    }
+
+    function syncRecUI() {
+      if (btnOpenModal) btnOpenModal.classList.toggle('is-recording', isRecording);
+      if (headerLabel) headerLabel.textContent = isRecording ? (isPaused ? `PAUSED ${fmtHms(elapsedMs)}` : `REC ${fmtHms(elapsedMs)}`) : 'Record';
+      if (statusDeck) {
+        statusDeck.classList.toggle('is-recording', isRecording && !isPaused);
+        statusDeck.classList.toggle('is-paused', isRecording && isPaused);
+      }
+      if (stateLabel) {
+        stateLabel.textContent = !isRecording ? 'READY TO RECORD' : (isPaused ? 'RECORDING PAUSED' : 'RECORDING LIVE TV OUTPUT');
+        stateLabel.style.color = !isRecording ? '#94a3b8' : (isPaused ? '#fbbf24' : '#f87171');
+      }
+      if (timerEl) timerEl.textContent = fmtHms(elapsedMs);
+      if (btnStart) btnStart.style.display = isRecording ? 'none' : 'inline-flex';
+      if (btnPause) {
+        btnPause.style.display = isRecording ? 'inline-flex' : 'none';
+        btnPause.textContent = isPaused ? '▶ Resume' : '⏸ Pause';
+      }
+      if (btnStop) btnStop.style.display = isRecording ? 'inline-flex' : 'none';
+      if (selQuality) selQuality.disabled = isRecording;
+      if (selAudio) selAudio.disabled = isRecording;
+    }
+
+    function cleanupStreams() {
+      if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+      if (captureVideoStream) {
+        captureVideoStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+        captureVideoStream = null;
+      }
+      if (captureAudioStream) {
+        captureAudioStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+        captureAudioStream = null;
+      }
+    }
+
+    async function startRecording() {
+      if (isRecording || !window.zionApi || !window.zionApi.tvRecGetSource) return;
+      if (btnStart) btnStart.disabled = true;
+      try {
+        const src = await window.zionApi.tvRecGetSource({
+          autoOpenDisplay: true,
+          displayId: state.selectedDisplayId || null
+        });
+        if (!src || !src.ok || !src.sourceId) {
+          showToast(`⚠️ ${src && src.error ? src.error : 'Open Live TV Output first to record.'}`);
+          return;
+        }
+        state.displayOpen = true;
+        if (typeof updateDisplayButtonUI === 'function') updateDisplayButtonUI();
+
+        const is1080 = selQuality && selQuality.value === '1080p';
+        const capW = is1080 ? 1920 : 1280;
+        const capH = is1080 ? 1080 : 720;
+        const videoBps = is1080 ? 6000000 : 3500000;
+
+        captureVideoStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: {
+              chromeMediaSource: src.mediaSource || 'tab',
+              chromeMediaSourceId: src.sourceId,
+              maxWidth: capW,
+              maxHeight: capH,
+              maxFrameRate: 30
+            }
+          }
+        });
+
+        const tracks = [...captureVideoStream.getVideoTracks()];
+        const audioChoice = selAudio ? selAudio.value : 'default';
+        let audioIncluded = false;
+        if (audioChoice !== 'none') {
+          try {
+            const audioConstraints = audioChoice === 'default'
+              ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+              : { deviceId: { exact: audioChoice }, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+            captureAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+            captureAudioStream.getAudioTracks().forEach(t => tracks.push(t));
+            audioIncluded = true;
+          } catch (_) {
+            showToast('ℹ️ No mic/mixer detected — recording Live TV video only.');
+          }
+        }
+
+        const combinedStream = new MediaStream(tracks);
+        const candidates = audioIncluded
+          ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
+          : ['video/webm;codecs=vp8', 'video/webm;codecs=h264', 'video/webm;codecs=vp9', 'video/webm'];
+        const chosenMime = candidates.find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
+
+        const svcTitle = (document.getElementById('service-title-input')?.value || 'ZionCast-Service').trim();
+        const started = await window.zionApi.tvRecStart({ prefix: svcTitle || 'ZionCast-Service', ext: 'webm' });
+        if (!started || !started.ok) {
+          cleanupStreams();
+          showToast(`⚠️ Could not create recording file: ${started && started.error ? started.error : 'Disk error'}`);
+          return;
+        }
+        currentFileName = started.fileName || 'ZionCast-Service.webm';
+        if (fileLabel) fileLabel.textContent = currentFileName;
+        if (sizeEl) sizeEl.textContent = '0.0 MB saved';
+
+        chunkWriteChain = Promise.resolve();
+        const recOpts = { videoBitsPerSecond: videoBps };
+        if (chosenMime) recOpts.mimeType = chosenMime;
+        if (audioIncluded) recOpts.audioBitsPerSecond = 128000;
+
+        recorder = new MediaRecorder(combinedStream, recOpts);
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            const blob = ev.data;
+            chunkWriteChain = chunkWriteChain.then(async () => {
+              const ab = await blob.arrayBuffer();
+              const res = await window.zionApi.tvRecChunk(new Uint8Array(ab));
+              if (res && typeof res.bytes === 'number' && sizeEl) {
+                sizeEl.textContent = `${fmtBytes(res.bytes)} saved`;
+              }
+            }).catch(() => {});
+          }
+        };
+        recorder.onerror = () => {
+          stopRecording();
+        };
+
+        // If TV window is closed mid-recording, save cleanly instead of losing the file
+        const vTrack = captureVideoStream.getVideoTracks()[0];
+        if (vTrack) {
+          vTrack.onended = () => {
+            if (isRecording) stopRecording();
+          };
+        }
+
+        isRecording = true;
+        isPaused = false;
+        elapsedMs = 0;
+        lastTickTs = Date.now();
+        recorder.start(1000);
+
+        timerInterval = setInterval(() => {
+          if (!isRecording) return;
+          const now = Date.now();
+          if (!isPaused) elapsedMs += (now - lastTickTs);
+          lastTickTs = now;
+          if (timerEl) timerEl.textContent = fmtHms(elapsedMs);
+          if (headerLabel) headerLabel.textContent = isPaused ? `PAUSED ${fmtHms(elapsedMs)}` : `REC ${fmtHms(elapsedMs)}`;
+        }, 500);
+
+        syncRecUI();
+        showToast(`⏺ Recording Live TV Output (${is1080 ? '1080p' : '720p'}${audioIncluded ? ' + Audio' : ''})`);
+      } catch (err) {
+        cleanupStreams();
+        isRecording = false;
+        isPaused = false;
+        syncRecUI();
+        showToast(`⚠️ Recording failed: ${err && err.message ? err.message : err}`);
+      } finally {
+        if (btnStart) btnStart.disabled = false;
+      }
+    }
+
+    async function stopRecording() {
+      if (!isRecording && !recorder) return;
+      isRecording = false;
+      isPaused = false;
+      const activeRec = recorder;
+      recorder = null;
+
+      if (activeRec && activeRec.state !== 'inactive') {
+        await new Promise((resolve) => {
+          const done = () => resolve();
+          activeRec.addEventListener('stop', done, { once: true });
+          try { activeRec.stop(); } catch (_) { resolve(); }
+          setTimeout(resolve, 2500);
+        });
+      }
+      await chunkWriteChain;
+      cleanupStreams();
+
+      let saved = null;
+      if (window.zionApi && window.zionApi.tvRecStop) {
+        saved = await window.zionApi.tvRecStop();
+      }
+      elapsedMs = 0;
+      if (fileLabel) {
+        fileLabel.textContent = saved && saved.fileName
+          ? `Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})`
+          : 'Streams directly to disk — safe for 3+ hour services';
+      }
+      syncRecUI();
+      await refreshRecentRecordings();
+      if (saved && saved.ok && saved.fileName) {
+        showToast(`✅ Service Recording Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
+      }
+    }
+
+    btnOpenModal.addEventListener('click', () => {
+      modal.classList.add('open');
+      refreshAudioInputs();
+      refreshRecentRecordings();
+      syncRecUI();
+    });
+    if (btnStart) btnStart.addEventListener('click', startRecording);
+    if (btnStop) btnStop.addEventListener('click', stopRecording);
+    if (btnPause) {
+      btnPause.addEventListener('click', () => {
+        if (!recorder || !isRecording) return;
+        try {
+          if (!isPaused && recorder.state === 'recording') {
+            recorder.pause();
+            isPaused = true;
+          } else if (isPaused && recorder.state === 'paused') {
+            recorder.resume();
+            isPaused = false;
+            lastTickTs = Date.now();
+          }
+          syncRecUI();
+        } catch (_) {}
+      });
+    }
+    if (btnOpenFolder) {
+      btnOpenFolder.addEventListener('click', () => {
+        if (window.zionApi && window.zionApi.tvRecOpenFolder) {
+          window.zionApi.tvRecOpenFolder('');
+        }
+      });
+    }
+  }
+
   function initAmbientWorshipPads() {
     const btnOpenPadsModal = document.getElementById('btn-open-pads-modal');
     const modalPads = document.getElementById('modal-pads');
@@ -8330,9 +9040,15 @@
     const keyButtons = document.querySelectorAll('.pad-key-btn');
     const btnTabKeys = document.getElementById('btn-pad-tab-keys');
     const btnTabNaija = document.getElementById('btn-pad-tab-naija');
+    const btnTabPraise = document.getElementById('btn-pad-tab-praise');
+    const btnTabWorshipMix = document.getElementById('btn-pad-tab-worship-mix');
     const panelKeys = document.getElementById('pad-panel-keys');
     const panelNaija = document.getElementById('pad-panel-naija');
+    const panelPraise = document.getElementById('pad-panel-praise');
+    const panelWorshipMix = document.getElementById('pad-panel-worship-mix');
     const naijaGrid = document.getElementById('naija-inst-grid');
+    const praiseGrid = document.getElementById('praise-loops-grid');
+    const worshipMixGrid = document.getElementById('worship-mix-grid');
     const naijaSeekSlider = document.getElementById('naija-seek-slider');
     const naijaTimeCur = document.getElementById('naija-time-cur');
     const naijaTimeDur = document.getElementById('naija-time-dur');
@@ -8342,6 +9058,13 @@
     const btnNaijaFwd = document.getElementById('btn-naija-fwd');
     const btnNaijaNext = document.getElementById('btn-naija-next');
 
+    const AUDIO_PLAYLISTS = {
+      naija: { tracks: NIGERIAN_WORSHIP_INSTRUMENTALS, grid: naijaGrid, label: 'Pure Instruments' },
+      praise: { tracks: PRAISE_AUDIO_LOOPS, grid: praiseGrid, label: 'Praise Loop' },
+      worshipMix: { tracks: WORSHIP_MIX_TRACKS, grid: worshipMixGrid, label: 'Worship Mix' }
+    };
+
+    let activePlaylistKey = 'naija';
     let currentNaijaIdx = -1;
     let lastKnownDuration = 0;
     let isScrubbingNaija = false;
@@ -8360,16 +9083,26 @@
     const ICON_PLAY_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>';
     const ICON_PAUSE_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>';
 
-    const startNaijaTrackByIndex = (idx) => {
-      if (!NIGERIAN_WORSHIP_INSTRUMENTALS.length) return;
-      const safeIdx = ((idx % NIGERIAN_WORSHIP_INSTRUMENTALS.length) + NIGERIAN_WORSHIP_INSTRUMENTALS.length) % NIGERIAN_WORSHIP_INSTRUMENTALS.length;
-      const track = NIGERIAN_WORSHIP_INSTRUMENTALS[safeIdx];
+    const clearAllTrackHighlights = () => {
+      [naijaGrid, praiseGrid, worshipMixGrid].forEach(g => {
+        if (g) g.querySelectorAll('.naija-inst-card').forEach(c => c.classList.remove('playing'));
+      });
+    };
+
+    const startAudioTrack = (listKey, idx) => {
+      const playlist = AUDIO_PLAYLISTS[listKey] || AUDIO_PLAYLISTS.naija;
+      const tracks = playlist.tracks;
+      if (!tracks || !tracks.length) return;
+      const safeIdx = ((idx % tracks.length) + tracks.length) % tracks.length;
+      const track = tracks[safeIdx];
+      activePlaylistKey = listKey;
       currentNaijaIdx = safeIdx;
       lastKnownDuration = 0;
       padSynth.stop();
       keyButtons.forEach(b => b.classList.remove('pad-active'));
-      if (naijaGrid) {
-        naijaGrid.querySelectorAll('.naija-inst-card').forEach((c, i) => c.classList.toggle('playing', i === safeIdx));
+      clearAllTrackHighlights();
+      if (playlist.grid) {
+        playlist.grid.querySelectorAll('.naija-inst-card').forEach((c, i) => c.classList.toggle('playing', i === safeIdx));
       }
       worshipInstPlayer.isPaused = false;
       worshipInstPlayer.playTrack(track);
@@ -8384,7 +9117,7 @@
         nowPlayingText.style.color = '#f8fafc';
       }
       if (toneDescText) {
-        toneDescText.textContent = `${track.style} • Key ${track.key} • Pure Instruments`;
+        toneDescText.textContent = `${track.style} • ${track.badge || ('Key ' + track.key)} • ${playlist.label}`;
       }
       if (btnOpenPadsModal) {
         btnOpenPadsModal.style.color = '#34d399';
@@ -8392,8 +9125,13 @@
       }
     };
 
-    if (btnNaijaPrev) btnNaijaPrev.addEventListener('click', () => startNaijaTrackByIndex(currentNaijaIdx <= 0 ? NIGERIAN_WORSHIP_INSTRUMENTALS.length - 1 : currentNaijaIdx - 1));
-    if (btnNaijaNext) btnNaijaNext.addEventListener('click', () => startNaijaTrackByIndex(currentNaijaIdx < 0 ? 0 : currentNaijaIdx + 1));
+    const startNaijaTrackByIndex = (idx) => startAudioTrack(activePlaylistKey, idx);
+
+    if (btnNaijaPrev) btnNaijaPrev.addEventListener('click', () => {
+      const len = (AUDIO_PLAYLISTS[activePlaylistKey]?.tracks || []).length || 1;
+      startAudioTrack(activePlaylistKey, currentNaijaIdx <= 0 ? len - 1 : currentNaijaIdx - 1);
+    });
+    if (btnNaijaNext) btnNaijaNext.addEventListener('click', () => startAudioTrack(activePlaylistKey, currentNaijaIdx < 0 ? 0 : currentNaijaIdx + 1));
     if (btnNaijaBack) btnNaijaBack.addEventListener('click', () => worshipInstPlayer.seekBy(-15));
     if (btnNaijaFwd) btnNaijaFwd.addEventListener('click', () => worshipInstPlayer.seekBy(15));
     if (btnNaijaPlayPause) {
@@ -8447,28 +9185,34 @@
       });
     }
 
-    if (btnTabKeys && btnTabNaija && panelKeys && panelNaija) {
-      btnTabKeys.addEventListener('click', () => {
-        btnTabKeys.classList.add('active');
-        btnTabNaija.classList.remove('active');
-        panelKeys.style.display = 'flex';
-        panelNaija.style.display = 'none';
+    const padTabs = [
+      { btn: btnTabKeys, panel: panelKeys },
+      { btn: btnTabNaija, panel: panelNaija },
+      { btn: btnTabPraise, panel: panelPraise },
+      { btn: btnTabWorshipMix, panel: panelWorshipMix }
+    ];
+    const activatePadTab = (targetBtn) => {
+      padTabs.forEach(({ btn, panel }) => {
+        const isActive = btn && btn === targetBtn;
+        if (btn) btn.classList.toggle('active', !!isActive);
+        if (panel) panel.style.display = isActive ? 'flex' : 'none';
       });
-      btnTabNaija.addEventListener('click', () => {
-        btnTabNaija.classList.add('active');
-        btnTabKeys.classList.remove('active');
-        panelNaija.style.display = 'flex';
-        panelKeys.style.display = 'none';
-      });
-    }
+    };
+    padTabs.forEach(({ btn }) => {
+      if (btn) btn.addEventListener('click', () => activatePadTab(btn));
+    });
 
-    if (naijaGrid) {
-      naijaGrid.innerHTML = '';
-      NIGERIAN_WORSHIP_INSTRUMENTALS.forEach((track, idx) => {
+    const renderAudioTrackGrid = (listKey) => {
+      const playlist = AUDIO_PLAYLISTS[listKey];
+      if (!playlist || !playlist.grid) return;
+      playlist.grid.innerHTML = '';
+      playlist.tracks.forEach((track, idx) => {
         const card = document.createElement('button');
         card.type = 'button';
         card.className = 'naija-inst-card';
         card.dataset.trackId = track.id;
+        card.dataset.playlistKey = listKey;
+        const badgeText = track.badge ? track.badge : `Key ${track.key}`;
         card.innerHTML = `
           <span class="naija-track-num">${String(idx + 1).padStart(2, '0')}</span>
           <span class="naija-track-main">
@@ -8476,15 +9220,19 @@
             <span class="naija-inst-meta">${escapeHtml(track.style)}</span>
           </span>
           <span class="naija-track-badges">
-            <span class="naija-key-pill">Key ${escapeHtml(track.key)}</span>
+            <span class="naija-key-pill">${escapeHtml(badgeText)}</span>
           </span>
         `;
         card.addEventListener('click', () => {
-          startNaijaTrackByIndex(idx);
+          startAudioTrack(listKey, idx);
         });
-        naijaGrid.appendChild(card);
+        playlist.grid.appendChild(card);
       });
-    }
+    };
+
+    renderAudioTrackGrid('naija');
+    renderAudioTrackGrid('praise');
+    renderAudioTrackGrid('worshipMix');
 
     keyButtons.forEach(btn => {
       btn.addEventListener('click', () => {
@@ -8492,7 +9240,7 @@
         if (!key) return;
 
         worshipInstPlayer.stop(true);
-        if (naijaGrid) naijaGrid.querySelectorAll('.naija-inst-card').forEach(c => c.classList.remove('playing'));
+        clearAllTrackHighlights();
         keyButtons.forEach(b => b.classList.remove('pad-active'));
         btn.classList.add('pad-active');
 
@@ -8520,9 +9268,9 @@
         if (padHeroDeck) padHeroDeck.classList.remove('is-playing');
         if (naijaTransportBar) naijaTransportBar.style.display = 'none';
         keyButtons.forEach(b => b.classList.remove('pad-active'));
-        if (naijaGrid) naijaGrid.querySelectorAll('.naija-inst-card').forEach(c => c.classList.remove('playing'));
+        clearAllTrackHighlights();
         if (nowPlayingText) {
-          nowPlayingText.textContent = 'Silent — Select a Key or Instrumental';
+          nowPlayingText.textContent = 'Silent — Select a Key, Loop, or Mix';
           nowPlayingText.style.color = '#94a3b8';
         }
         if (btnOpenPadsModal) {
@@ -8738,14 +9486,29 @@
         return;
       }
 
-      // Verse/Chorus tags like [Verse 1], [Chorus], [Bridge], [Ending]
-      const tagMatch = trimmed.match(/^\[?(verse\s*\d*|chorus\s*\d*|bridge\s*\d*|tag|ending|v\d+|c\d+)\]?$/i);
+      // Section labels such as [Verse 1], Chorus:, Stanza 2, or Pre-Chorus.
+      const tagMatch = trimmed.match(/^\[?\s*(pre[\s-]?chorus|verse|chorus|stanza|bridge|refrain|intro|outro|ending|tag|v|c)\s*(\d*)\s*\]?\s*:?\s*$/i);
       if (tagMatch) {
         if (currentBody.length > 0) {
           slides.push({ label: currentLabel, body: currentBody.join('\n') });
           currentBody = [];
         }
-        currentLabel = trimmed.replace(/[\[\]]/g, '');
+        const labelKey = tagMatch[1].toLowerCase().replace(/[\s-]/g, '');
+        const labelNames = {
+          prechorus: 'Pre-Chorus',
+          verse: 'Verse',
+          chorus: 'Chorus',
+          stanza: 'Stanza',
+          bridge: 'Bridge',
+          refrain: 'Refrain',
+          intro: 'Intro',
+          outro: 'Outro',
+          ending: 'Ending',
+          tag: 'Tag',
+          v: 'Verse',
+          c: 'Chorus'
+        };
+        currentLabel = `${labelNames[labelKey]}${tagMatch[2] ? ` ${tagMatch[2]}` : ''}`;
         return;
       }
 
@@ -9142,7 +9905,113 @@
     });
 
     // Search filters
-    if (songsSearchInput) songsSearchInput.addEventListener('input', (e) => renderSongsList(e.target.value));
+    if (songsSearchInput) {
+      songsSearchInput.addEventListener('input', (e) => {
+        onlineSongSearchRequestId++;
+        renderSongsList(e.target.value);
+      });
+    }
+    const btnSearchSongsOnline = document.getElementById('btn-search-songs-online');
+    const modalSongSearchSettings = document.getElementById('modal-song-search-settings');
+    const songSearchApiKeyInput = document.getElementById('song-search-api-key');
+    const songSearchApiStatus = document.getElementById('song-search-api-status');
+    let pendingOnlineSongQuery = '';
+
+    const openSongSearchSettings = async () => {
+      if (songSearchApiStatus) songSearchApiStatus.textContent = 'Checking saved key...';
+      if (modalSongSearchSettings) modalSongSearchSettings.classList.add('open');
+      focusInputSafely(songSearchApiKeyInput);
+      try {
+        const configured = await window.zionApi.getSongSearchApiKeyStatus();
+        if (songSearchApiStatus) {
+          songSearchApiStatus.textContent = configured
+            ? 'A key is saved on this device. Enter another key to replace it.'
+            : 'No API key is configured on this device.';
+        }
+      } catch (error) {
+        console.error('Could not check song search key status:', error);
+        if (songSearchApiStatus) songSearchApiStatus.textContent = error.message || 'Could not check the saved key.';
+      }
+    };
+
+    const runOnlineSongSearch = async (query) => {
+      const requestId = ++onlineSongSearchRequestId;
+      renderOnlineSongSearchMessage(`🔍 Searching online lyrics for "${query}"...`);
+      try {
+        const results = await window.zionApi.searchSongsOnline(query);
+        if (requestId !== onlineSongSearchRequestId) return;
+        renderOnlineSongSearchResults(query, Array.isArray(results) ? results : []);
+      } catch (error) {
+        if (requestId !== onlineSongSearchRequestId) return;
+        console.error('Online song search failed:', error);
+        renderOnlineSongSearchMessage(error.message || 'Could not search online lyrics. Check your internet connection.', true);
+        showToast(error.message || 'Could not search online lyrics.', 'error');
+      }
+    };
+
+    if (btnSearchSongsOnline) {
+      btnSearchSongsOnline.addEventListener('click', async () => {
+        const query = songsSearchInput ? songsSearchInput.value.trim() : '';
+        if (!query) {
+          showToast('Type a song title or artist to search online.', 'warning');
+          if (songsSearchInput) focusInputSafely(songsSearchInput);
+          return;
+        }
+        await runOnlineSongSearch(query);
+      });
+    }
+    if (songsSearchInput && btnSearchSongsOnline) {
+      songsSearchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          btnSearchSongsOnline.click();
+        }
+      });
+    }
+
+    const btnSongSearchSettings = document.getElementById('btn-song-search-settings');
+    if (btnSongSearchSettings) btnSongSearchSettings.addEventListener('click', openSongSearchSettings);
+
+    const btnSaveSongSearchApiKey = document.getElementById('btn-save-song-search-api-key');
+    if (btnSaveSongSearchApiKey) {
+      btnSaveSongSearchApiKey.addEventListener('click', async () => {
+        const apiKey = songSearchApiKeyInput ? songSearchApiKeyInput.value.trim() : '';
+        if (!apiKey) {
+          showToast('Enter your Brave Search API key.', 'warning');
+          focusInputSafely(songSearchApiKeyInput);
+          return;
+        }
+
+        btnSaveSongSearchApiKey.disabled = true;
+        try {
+          await window.zionApi.saveSongSearchApiKey(apiKey);
+          if (songSearchApiKeyInput) songSearchApiKeyInput.value = '';
+          if (modalSongSearchSettings) modalSongSearchSettings.classList.remove('open');
+          showToast('Search API key saved securely on this device.', 'success');
+          const query = pendingOnlineSongQuery;
+          pendingOnlineSongQuery = '';
+          if (query) await runOnlineSongSearch(query);
+        } catch (error) {
+          console.error('Could not save search API key:', error);
+          if (songSearchApiStatus) songSearchApiStatus.textContent = error.message || 'Could not save the API key.';
+          showToast(error.message || 'Could not save the API key.', 'error');
+        } finally {
+          btnSaveSongSearchApiKey.disabled = false;
+        }
+      });
+    }
+
+    const btnGetBraveSearchApiKey = document.getElementById('btn-get-brave-search-api-key');
+    if (btnGetBraveSearchApiKey) {
+      btnGetBraveSearchApiKey.addEventListener('click', async () => {
+        try {
+          await window.zionApi.openExternalUrl('https://brave.com/search/api/');
+        } catch (error) {
+          console.error('Could not open Brave Search API page:', error);
+          showToast('Could not open the Brave Search API page.', 'error');
+        }
+      });
+    }
     if (customSearchInput) customSearchInput.addEventListener('input', (e) => renderCustomSlidesList(e.target.value));
 
 
@@ -9467,8 +10336,14 @@
 
     const btnImportSongModal = document.getElementById('btn-import-song-modal');
     if (btnImportSongModal) btnImportSongModal.addEventListener('click', () => {
+      const titleInput = document.getElementById('import-song-title');
+      const authorInput = document.getElementById('import-song-author');
+      const lyricsInput = document.getElementById('import-raw-text');
+      if (titleInput) titleInput.value = songsSearchInput ? songsSearchInput.value.trim() : '';
+      if (authorInput) authorInput.value = '';
+      if (lyricsInput) lyricsInput.value = '';
       if (modalImport) modalImport.classList.add('open');
-      focusInputSafely(document.getElementById('import-raw-text'));
+      focusInputSafely(titleInput);
     });
 
     const openCustomAnnouncementModal = () => {
@@ -9527,8 +10402,16 @@
     if (btnParseImport) {
       btnParseImport.addEventListener('click', () => {
         const raw = (document.getElementById('import-raw-text')?.value || '').trim();
-        if (!raw) return;
+        if (!raw) {
+          showToast('Paste the song lyrics before importing.', 'warning');
+          focusInputSafely(document.getElementById('import-raw-text'));
+          return;
+        }
         const parsed = parseOpenLPLyrics(raw);
+        const title = (document.getElementById('import-song-title')?.value || '').trim();
+        const author = (document.getElementById('import-song-author')?.value || '').trim();
+        if (title) parsed.title = title;
+        if (author) parsed.author = author;
         songsLibrary.unshift(parsed);
         saveStoredLibrary();
         renderSongsList(songsSearchInput ? songsSearchInput.value : '');
@@ -9622,6 +10505,7 @@
     initCountdownTimer();
     initDualBibleComparison();
     initAmbientWorshipPads();
+    initTvServiceRecorder();
     initAudioOutputRouting();
     initCrewMeetStudio();
     if (serviceTitleInput) {
@@ -9793,7 +10677,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.6';
+          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.7';
         }
       } catch (err) {
         console.warn('Update check warning:', err);

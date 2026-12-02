@@ -348,6 +348,16 @@ class RemoteServer {
 
       const tryListen = () => {
         const srv = https.createServer({ key: creds.key, cert: creds.cert }, (req, res) => this.handleRequest(req, res));
+        // Disable Node 18+ 5-minute requestTimeout so long-lived mobile SSE camera connections NEVER get force-killed!
+        srv.requestTimeout = 0;
+        srv.headersTimeout = 0;
+        srv.keepAliveTimeout = 0;
+        srv.on('connection', (socket) => {
+          try {
+            socket.setNoDelay(true);
+            socket.setKeepAlive(true, 4000);
+          } catch (_) {}
+        });
         srv.on('error', (err) => {
           if (err.code === 'EADDRINUSE' && currentPort < maxPort) {
             currentPort++;
@@ -373,6 +383,10 @@ class RemoteServer {
 
       const tryListen = () => {
         const srv = http.createServer((req, res) => this.handleRequest(req, res));
+        // Disable Node 18+ 5-minute requestTimeout so Desk & Remote SSE streams NEVER get force-killed!
+        srv.requestTimeout = 0;
+        srv.headersTimeout = 0;
+        srv.keepAliveTimeout = 0;
 
         srv.on('connection', (socket) => {
           try {
@@ -428,7 +442,7 @@ class RemoteServer {
             }
             for (const sc of this.camSignalClients) {
               try {
-                sc.res.write(': ping\n\n');
+                sc.res.write('event: hb\ndata: 1\n\n');
               } catch (_) {
                 this.camSignalClients.delete(sc);
               }
@@ -652,6 +666,15 @@ class RemoteServer {
         ? this.assignAvailablePublisherSlot(requestedSlot || '1', pubId)
         : requestedSlot;
 
+      try {
+        req.setTimeout(0);
+        res.setTimeout(0);
+        if (req.socket) {
+          req.socket.setNoDelay(true);
+          req.socket.setKeepAlive(true, 4000);
+        }
+      } catch (_) {}
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
@@ -695,29 +718,38 @@ class RemoteServer {
           // If another publisher SSE for this slot is already open, ignore stale close
           const hasOtherPub = Array.from(this.camSignalClients).some(c => c.role === 'publisher' && c.slot === slot);
           if (hasOtherPub) return;
-          // 10-second grace period so brief mobile Wi-Fi/Safari SSE resets never kill a live WebRTC feed
+          // 25-second grace period + HTTP heartbeat check so mobile Wi-Fi/Safari SSE resets never kill a live WebRTC feed
           if (this.camDisconnectTimers.has(slot)) {
             clearTimeout(this.camDisconnectTimers.get(slot));
           }
-          const timer = setTimeout(() => {
-            this.camDisconnectTimers.delete(slot);
-            const stillOpen = Array.from(this.camSignalClients).some(c => c.role === 'publisher' && c.slot === slot);
-            if (stillOpen) return;
-            if (this.crewMicSlots.has(slot)) {
-              this.crewMicSlots.delete(slot);
-              this.broadcastCamSignal({ type: 'crew-mic-stop', targetRole: 'viewer', slot });
-            }
-            if (this.offlineCams.has(slot)) {
-              this.offlineCams.delete(slot);
-              this.camZoomBySlot.delete(slot);
-              this.broadcastCamSignal({ type: 'cam-left', slot, cams: Array.from(this.offlineCams.values()) });
-              this.broadcastActiveCamCountTally();
-              if (this.onActionCallback) {
-                this.onActionCallback('wcam-offline-changed', { cams: Array.from(this.offlineCams.values()) });
+          const scheduleGraceCheck = () => {
+            const timer = setTimeout(() => {
+              this.camDisconnectTimers.delete(slot);
+              const stillOpen = Array.from(this.camSignalClients).some(c => c.role === 'publisher' && c.slot === slot);
+              if (stillOpen) return;
+              const existingCam = this.offlineCams.get(slot);
+              if (existingCam && existingCam.lastSeenAt && (Date.now() - existingCam.lastSeenAt) < 12000) {
+                // Phone is still actively polling /api/status or signaling — keep the live WebRTC stream alive!
+                scheduleGraceCheck();
+                return;
               }
-            }
-          }, 10000);
-          this.camDisconnectTimers.set(slot, timer);
+              if (this.crewMicSlots.has(slot)) {
+                this.crewMicSlots.delete(slot);
+                this.broadcastCamSignal({ type: 'crew-mic-stop', targetRole: 'viewer', slot });
+              }
+              if (this.offlineCams.has(slot)) {
+                this.offlineCams.delete(slot);
+                this.camZoomBySlot.delete(slot);
+                this.broadcastCamSignal({ type: 'cam-left', slot, cams: Array.from(this.offlineCams.values()) });
+                this.broadcastActiveCamCountTally();
+                if (this.onActionCallback) {
+                  this.onActionCallback('wcam-offline-changed', { cams: Array.from(this.offlineCams.values()) });
+                }
+              }
+            }, 25000);
+            this.camDisconnectTimers.set(slot, timer);
+          };
+          scheduleGraceCheck();
         }
       });
       return;
@@ -747,7 +779,8 @@ class RemoteServer {
               slot,
               pubId: msg.pubId || '',
               label: msg.label || `Wi-Fi Phone Cam ${slot}`,
-              connectedAt: Date.now()
+              connectedAt: Date.now(),
+              lastSeenAt: Date.now()
             };
             this.offlineCams.set(slot, camInfo);
             this.broadcastCamSignal({ type: 'cam-joined', slot, cam: camInfo, trackChanged: !!msg.trackChanged, cams: Array.from(this.offlineCams.values()) });
@@ -792,6 +825,15 @@ class RemoteServer {
 
     // 1. Server-Sent Events (SSE) Stream
     if (url.pathname === '/api/events') {
+      try {
+        req.setTimeout(0);
+        res.setTimeout(0);
+        if (req.socket) {
+          req.socket.setNoDelay(true);
+          req.socket.setKeepAlive(true, 4000);
+        }
+      } catch (_) {}
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
@@ -807,10 +849,27 @@ class RemoteServer {
       return;
     }
 
-    // 2. Status API
+    // 2. Status API (also acts as a lightweight HTTP keepalive for active wireless phone cameras)
     if (url.pathname === '/api/status' && req.method === 'GET') {
+      const qSlot = String(url.searchParams.get('slot') || '');
+      const qPubId = String(url.searchParams.get('pubId') || '');
+      const qStreaming = url.searchParams.get('streaming') === '1';
+      let camRegistered = undefined;
+      if (qSlot && qStreaming) {
+        const existing = this.offlineCams.get(qSlot);
+        if (existing && (!qPubId || !existing.pubId || existing.pubId === qPubId)) {
+          existing.lastSeenAt = Date.now();
+          if (this.camDisconnectTimers.has(qSlot)) {
+            clearTimeout(this.camDisconnectTimers.get(qSlot));
+            this.camDisconnectTimers.delete(qSlot);
+          }
+          camRegistered = true;
+        } else {
+          camRegistered = false;
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, status: this.currentStatus }));
+      res.end(JSON.stringify({ success: true, status: this.currentStatus, camRegistered }));
       return;
     }
 
@@ -4107,8 +4166,8 @@ renderCamerasUI(state);
       </select>
       <select id="sel-cam-res" class="c-select">
         <option value="2160">4K</option>
-        <option value="1080" selected>1080p</option>
-        <option value="720">720p</option>
+        <option value="1080">1080p</option>
+        <option value="720" selected>720p HD</option>
         <option value="480">480p</option>
       </select>
       <button id="btn-crew-mic" class="c-btn" type="button" title="Talk to ZionCast desk operator (private — never goes to TV)">🎙️ Mic</button>
@@ -4382,12 +4441,22 @@ renderCamerasUI(state);
         });
       }
 
-      function sendSignal(payload) {
+      function sendSignal(payload, attempt) {
+        var tries = attempt || 0;
         return fetch('/api/cam-signal', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        }).catch(function() {});
+        }).then(function(r) {
+          if (!r.ok && tries < 1 && payload && payload.type !== 'ice' && payload.type !== 'cam-zoom') {
+            return new Promise(function(res) { setTimeout(function() { res(sendSignal(payload, tries + 1)); }, 400); });
+          }
+          return r;
+        }).catch(function() {
+          if (tries < 1 && payload && payload.type !== 'ice' && payload.type !== 'cam-zoom') {
+            return new Promise(function(res) { setTimeout(function() { res(sendSignal(payload, tries + 1)); }, 400); });
+          }
+        });
       }
 
       function updateTallyUI(status) {
@@ -4499,16 +4568,16 @@ renderCamerasUI(state);
       }
 
       function getTargetVideoParams() {
-        var hVal = parseInt(selRes.value, 10) || 1080;
-        var baseBps = hVal >= 2160 ? 10000000 : (hVal >= 1080 ? 6000000 : (hVal >= 720 ? 3500000 : 1800000));
+        var hVal = parseInt(selRes.value, 10) || 720;
+        var baseBps = hVal >= 2160 ? 6000000 : (hVal >= 1080 ? 3800000 : (hVal >= 720 ? 2200000 : 1200000));
         var fps = 30;
-        var degPref = 'balanced';
-        // Smooth, zero-bufferbloat Wi-Fi broadcast bitrates: crisp 6 Mbps H.264 High 1080p30 with zero Wi-Fi freezes
+        var degPref = 'maintain-framerate';
+        // Zero-bufferbloat church Wi-Fi bitrates: crisp H.264 with zero lag, zero overheating, and smooth multi-cam
         if (activeCamCount >= 3) {
-          baseBps = isOnAir ? Math.min(baseBps, 4500000) : Math.min(baseBps, 1500000);
+          baseBps = isOnAir ? Math.min(baseBps, 2400000) : Math.min(baseBps, 850000);
           fps = isOnAir ? 30 : 20;
         } else if (activeCamCount === 2) {
-          baseBps = isOnAir ? Math.min(baseBps, 5000000) : Math.min(baseBps, 2000000);
+          baseBps = isOnAir ? Math.min(baseBps, 2800000) : Math.min(baseBps, 1100000);
           fps = isOnAir ? 30 : 24;
         }
         return { maxBps: baseBps, maxFps: fps, kbps: Math.round(baseBps / 1000), degPref: degPref };
@@ -4700,6 +4769,25 @@ renderCamerasUI(state);
           }
           pc.addTrack(track, localStream);
         });
+        var peerReconnectTimer = null;
+        var schedulePeerReannounce = function() {
+          if (!isStreaming || userStopped) return;
+          if (peerReconnectTimer) return;
+          peerReconnectTimer = setTimeout(function() {
+            peerReconnectTimer = null;
+            if (!isStreaming || userStopped || !localStream) return;
+            var hasLive = localStream.getVideoTracks().some(function(t) { return t.readyState === 'live'; });
+            if (!hasLive) {
+              scheduleAutoResume();
+              return;
+            }
+            connectSignalSSE(function() {
+              if (isStreaming && !userStopped) {
+                sendSignal({ type: 'hello', slot: slot, pubId: pubId, trackChanged: true, label: 'Wi-Fi Phone Cam ' + slot });
+              }
+            });
+          }, 1200);
+        };
         pc.onconnectionstatechange = function() {
           if (peers[viewerId] !== pc) return;
           if (pc.connectionState === 'connected') {
@@ -4707,6 +4795,7 @@ renderCamerasUI(state);
           } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
             try { pc.close(); } catch (_) {}
             if (peers[viewerId] === pc) delete peers[viewerId];
+            schedulePeerReannounce();
           }
         };
         pc.oniceconnectionstatechange = function() {
@@ -4714,6 +4803,7 @@ renderCamerasUI(state);
           if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
             try { pc.close(); } catch (_) {}
             if (peers[viewerId] === pc) delete peers[viewerId];
+            schedulePeerReannounce();
           }
         };
         pc.onicecandidate = function(ev) {
@@ -4749,6 +4839,21 @@ renderCamerasUI(state);
         });
       }
 
+      var lastSseActivityAt = Date.now();
+      var zeroPeerTicks = 0;
+
+      function forceReconnectSignalSSE(reannounce) {
+        if (sse) {
+          try { sse.close(); } catch (_) {}
+          sse = null;
+        }
+        connectSignalSSE(function() {
+          if (reannounce && isStreaming && !userStopped) {
+            sendSignal({ type: 'hello', slot: slot, pubId: pubId, trackChanged: true, label: 'Wi-Fi Phone Cam ' + slot });
+          }
+        });
+      }
+
       function connectSignalSSE(onReadyHello) {
         if (sse && sse.readyState === 1) {
           if (onReadyHello) onReadyHello();
@@ -4761,6 +4866,7 @@ renderCamerasUI(state);
           return;
         }
         if (sse) { try { sse.close(); } catch (_) {} }
+        lastSseActivityAt = Date.now();
         sse = new EventSource('/api/cam-events?role=publisher&slot=' + encodeURIComponent(slot) + '&pubId=' + encodeURIComponent(pubId));
         var sseSynced = false;
         var flushSseCallbacks = function() {
@@ -4774,11 +4880,16 @@ renderCamerasUI(state);
             sendSignal({ type: 'hello', slot: slot, pubId: pubId, label: 'Wi-Fi Phone Cam ' + slot });
           }
         };
+        sse.addEventListener('hb', function() {
+          lastSseActivityAt = Date.now();
+        });
         sse.onopen = function() {
+          lastSseActivityAt = Date.now();
           // Wait briefly for initial wcam-sync / slot-assigned before firing hello so we never send a stale slot
           setTimeout(flushSseCallbacks, 80);
         };
         sse.onmessage = function(ev) {
+          lastSseActivityAt = Date.now();
           try {
             var msg = JSON.parse(ev.data);
             if (msg.type === 'slot-assigned' && msg.slot) {
@@ -4853,7 +4964,11 @@ renderCamerasUI(state);
       function pollCamStatus() {
         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         var tid = controller ? setTimeout(function() { controller.abort(); }, 2500) : null;
-        fetch('/api/status?_t=' + Date.now(), {
+        var qs = '?_t=' + Date.now()
+          + '&slot=' + encodeURIComponent(slot)
+          + '&pubId=' + encodeURIComponent(pubId)
+          + '&streaming=' + (isStreaming ? '1' : '0');
+        fetch('/api/status' + qs, {
           cache: 'no-store',
           signal: controller ? controller.signal : undefined
         })
@@ -4863,6 +4978,10 @@ renderCamerasUI(state);
           })
           .then(function(res) {
             if (res && res.status) updateTallyUI(res.status);
+            if (isStreaming && !userStopped && res && res.camRegistered === false) {
+              // Server dropped this slot during a long Wi-Fi outage — auto-re-register immediately!
+              forceReconnectSignalSSE(true);
+            }
           })
           .catch(function() {
             if (tid) clearTimeout(tid);
@@ -5181,10 +5300,38 @@ renderCamerasUI(state);
         if (isStreaming) sendSignal({ type: 'bye', slot: slot });
       });
 
+      window.addEventListener('online', function() {
+        if (isStreaming && !userStopped) {
+          forceReconnectSignalSSE(true);
+        } else {
+          forceReconnectSignalSSE(false);
+        }
+      });
+
       setInterval(async function() {
-        if (!isStreaming || !resBadge) return;
+        if (!isStreaming) return;
+        // 1. Detect silent half-open SSE sockets (common on mobile Wi-Fi/Safari) and force reconnect
+        if (Date.now() - lastSseActivityAt > 12000) {
+          lastSseActivityAt = Date.now();
+          forceReconnectSignalSSE(Object.keys(peers).length === 0);
+        }
+        // 2. If streaming with zero active peers for 6+ seconds, auto-re-announce to Desk
         var vIds = Object.keys(peers);
-        if (!vIds.length) return;
+        if (!vIds.length) {
+          zeroPeerTicks++;
+          if (zeroPeerTicks >= 3) {
+            zeroPeerTicks = 0;
+            if (localStream && localStream.getVideoTracks().some(function(t) { return t.readyState === 'live'; })) {
+              connectSignalSSE(function() {
+                if (isStreaming && !userStopped) {
+                  sendSignal({ type: 'hello', slot: slot, pubId: pubId, trackChanged: true, label: 'Wi-Fi Phone Cam ' + slot });
+                }
+              });
+            }
+          }
+          return;
+        }
+        zeroPeerTicks = 0;
         var pc = peers[vIds[0]];
         if (!pc || !pc.getStats) return;
         try {
@@ -5197,12 +5344,23 @@ renderCamerasUI(state);
               sentBytes = r.bytesSent || sentBytes;
             }
           });
-          var prev = pc.__lastTx || { bytes: 0, ts: Date.now() };
+          var prev = pc.__lastTx || { bytes: 0, ts: Date.now(), stalled: 0 };
           var dt = Math.max(0.5, (Date.now() - prev.ts) / 1000);
           var mbps = sentBytes > prev.bytes ? (((sentBytes - prev.bytes) * 8) / dt / 1000000).toFixed(1) : '';
-          pc.__lastTx = { bytes: sentBytes, ts: Date.now() };
+          var stalled = (sentBytes <= prev.bytes) ? ((prev.stalled || 0) + 1) : 0;
+          pc.__lastTx = { bytes: sentBytes, ts: Date.now(), stalled: stalled };
           var rw = (fw && fh) ? (fw + '×' + fh) : (videoEl.videoWidth ? (videoEl.videoWidth + '×' + videoEl.videoHeight) : '');
-          if (rw) resBadge.textContent = rw + (mbps ? (' • ' + mbps + 'M') : '');
+          if (resBadge && rw) resBadge.textContent = rw + (mbps ? (' • ' + mbps + 'M') : '');
+          // 3. Detect stalled/zombie WebRTC sender (0 new bytes for 8+ seconds) and auto-heal
+          if (stalled >= 4 && localStream && localStream.getVideoTracks().some(function(t) { return t.readyState === 'live'; })) {
+            try { pc.close(); } catch (_) {}
+            if (peers[vIds[0]] === pc) delete peers[vIds[0]];
+            connectSignalSSE(function() {
+              if (isStreaming && !userStopped) {
+                sendSignal({ type: 'hello', slot: slot, pubId: pubId, trackChanged: true, label: 'Wi-Fi Phone Cam ' + slot });
+              }
+            });
+          }
         } catch (_) {}
       }, 2000);
 
