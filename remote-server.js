@@ -740,7 +740,7 @@ class RemoteServer {
               if (this.offlineCams.has(slot)) {
                 this.offlineCams.delete(slot);
                 this.camZoomBySlot.delete(slot);
-                this.broadcastCamSignal({ type: 'cam-left', slot, cams: Array.from(this.offlineCams.values()) });
+                this.broadcastCamSignal({ type: 'cam-left', slot, explicit: false, cams: Array.from(this.offlineCams.values()) });
                 this.broadcastActiveCamCountTally();
                 if (this.onActionCallback) {
                   this.onActionCallback('wcam-offline-changed', { cams: Array.from(this.offlineCams.values()) });
@@ -798,7 +798,7 @@ class RemoteServer {
             if (this.crewMicSlots.delete(slot)) {
               this.broadcastCamSignal({ type: 'crew-mic-stop', targetRole: 'viewer', slot });
             }
-            this.broadcastCamSignal({ type: 'cam-left', slot, cams: Array.from(this.offlineCams.values()) });
+            this.broadcastCamSignal({ type: 'cam-left', slot, explicit: true, cams: Array.from(this.offlineCams.values()) });
             this.broadcastActiveCamCountTally();
             if (this.onActionCallback) {
               this.onActionCallback('wcam-offline-changed', { cams: Array.from(this.offlineCams.values()) });
@@ -1018,8 +1018,9 @@ class RemoteServer {
       const autoplay = url.searchParams.get('autoplay') || '1';
       const mute = url.searchParams.get('mute') || '0';
       const loop = url.searchParams.get('loop') || '0';
+      const vq = url.searchParams.get('vq') || 'hd720';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(this.getEmbedHtml(vid, autoplay, mute, 'hd720', loop));
+      res.end(this.getEmbedHtml(vid, autoplay, mute, vq, loop));
       return;
     }
 
@@ -3463,6 +3464,20 @@ renderCamerasUI(state);
           sendCmd('seekTo', [target, true]);
           return;
         }
+        if (data.type === 'yt-load' && data.vid) {
+          userPaused = false;
+          lastCurrentTime = 0;
+          lastDuration = 0;
+          const cleanVid = String(data.vid).replace(/[^A-Za-z0-9_-]/g, '');
+          if (typeof data.volume === 'number') {
+            desiredVol = Math.max(0, Math.min(100, Math.round(data.volume)));
+          }
+          sendCmd('loadVideoById', [{ videoId: cleanVid, suggestedQuality: '${vqParam}' }]);
+          if (desiredVol !== null) {
+            setTimeout(() => sendCmd('setVolume', [desiredVol]), 250);
+          }
+          return;
+        }
         if (data.type === 'yt-stop') {
           userPaused = true;
           sendCmd('stopVideo', []);
@@ -3480,11 +3495,22 @@ renderCamerasUI(state);
             }, '*');
           }
         }
-        if (data.event === 'onReady' && desiredVol !== null) {
-          sendCmd('setVolume', [desiredVol]);
+        if (data.event === 'onReady') {
+          if (desiredVol !== null) sendCmd('setVolume', [desiredVol]);
+          if ('${vqParam}' === 'small') sendCmd('setPlaybackQuality', ['small']);
         }
-        if (data.event === 'onStateChange' && data.info === 2 && ${autoPlayParam} && !userPaused) {
-          setTimeout(() => { if (!userPaused) sendCmd('playVideo', []); }, 2000);
+        if (data.event === 'onError' && window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'yt-error', code: data.info }, '*');
+        }
+        if (data.event === 'onStateChange') {
+          if (data.info === 1 && window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'yt-playing' }, '*');
+          } else if (data.info === 0 && !userPaused && ${loop === '1' ? 'true' : 'false'}) {
+            sendCmd('seekTo', [0, true]);
+            sendCmd('playVideo', []);
+          } else if (data.info === 2 && ${autoPlayParam} && !userPaused) {
+            setTimeout(() => { if (!userPaused) sendCmd('playVideo', []); }, 2000);
+          }
         }
       } catch (_) {}
     });
@@ -4569,15 +4595,15 @@ renderCamerasUI(state);
 
       function getTargetVideoParams() {
         var hVal = parseInt(selRes.value, 10) || 720;
-        var baseBps = hVal >= 2160 ? 6000000 : (hVal >= 1080 ? 3800000 : (hVal >= 720 ? 2200000 : 1200000));
+        var baseBps = hVal >= 2160 ? 5000000 : (hVal >= 1080 ? 3000000 : (hVal >= 720 ? 1800000 : 900000));
         var fps = 30;
         var degPref = 'maintain-framerate';
-        // Zero-bufferbloat church Wi-Fi bitrates: crisp H.264 with zero lag, zero overheating, and smooth multi-cam
+        // Ultra-stable zero-bufferbloat church Wi-Fi bitrates: crisp H.264 with zero lag and zero disconnects
         if (activeCamCount >= 3) {
-          baseBps = isOnAir ? Math.min(baseBps, 2400000) : Math.min(baseBps, 850000);
+          baseBps = isOnAir ? Math.min(baseBps, 2000000) : Math.min(baseBps, 700000);
           fps = isOnAir ? 30 : 20;
         } else if (activeCamCount === 2) {
-          baseBps = isOnAir ? Math.min(baseBps, 2800000) : Math.min(baseBps, 1100000);
+          baseBps = isOnAir ? Math.min(baseBps, 2200000) : Math.min(baseBps, 900000);
           fps = isOnAir ? 30 : 24;
         }
         return { maxBps: baseBps, maxFps: fps, kbps: Math.round(baseBps / 1000), degPref: degPref };
@@ -5132,6 +5158,16 @@ renderCamerasUI(state);
             return;
           }
           if (!stream) throw lastCamErr || new Error('Could not open camera');
+          // Also capture phone microphone for ZionCast Live TV Service Recording (always muted on TV speakers to prevent feedback)
+          try {
+            var camAudioStream = await navigator.mediaDevices.getUserMedia({
+              audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+              video: false
+            });
+            camAudioStream.getAudioTracks().forEach(function(at) {
+              stream.addTrack(at);
+            });
+          } catch (_) {}
           localStream = stream;
           populateCameraLenses();
           var newVideoTrack = localStream.getVideoTracks()[0];
@@ -5206,6 +5242,13 @@ renderCamerasUI(state);
                     applySenderHdParams(pObj);
                     replacedCount++;
                   } catch (_) {}
+                }
+                var newAudioTrack = localStream && localStream.getAudioTracks()[0];
+                if (newAudioTrack && pObj.getSenders) {
+                  var aSender = pObj.getSenders().find(function(s) { return s.track && s.track.kind === 'audio'; });
+                  if (aSender && typeof aSender.replaceTrack === 'function') {
+                    try { await aSender.replaceTrack(newAudioTrack); } catch (_) {}
+                  }
                 }
               }
             }

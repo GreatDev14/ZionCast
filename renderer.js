@@ -1353,7 +1353,7 @@
 
   const wcamRelayChan = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('zioncast-wcam-relay') : null;
   const relayPcs = new Map();
-  function applyRelayBitrate(pc, maxBps = 12000000) {
+  function applyRelayBitrate(pc, maxBps = 3500000) {
     if (!pc || !pc.getSenders) return;
     pc.getSenders().forEach(sender => {
       if (sender.track && sender.track.kind === 'video' && sender.getParameters && sender.setParameters) {
@@ -1363,8 +1363,8 @@
           p.encodings[0].maxBitrate = maxBps;
           p.encodings[0].maxFramerate = 30;
           p.encodings[0].scaleResolutionDownBy = 1.0;
-          // 127.0.0.1 loopback has unlimited bandwidth — NEVER allow WebRTC to downscale TV resolution!
-          p.degradationPreference = 'maintain-resolution';
+          // Prioritize smooth zero-lag frame rate on laptop CPUs while keeping sharp HD TV output
+          p.degradationPreference = 'maintain-framerate';
           sender.setParameters(p).catch(() => {
             try {
               const p2 = sender.getParameters() || {};
@@ -1412,7 +1412,7 @@
         } catch (_) {}
         pc.onconnectionstatechange = () => {
           if (pc.connectionState === 'connected') {
-            applyRelayBitrate(pc, 8000000);
+            applyRelayBitrate(pc, 3500000);
           } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
             if (relayPcs.get(msg.relayId) === entry) {
               try { pc.close(); } catch (_) {}
@@ -1431,9 +1431,9 @@
         };
         try {
           const offer = await pc.createOffer();
-          const boosted = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 8000, 2000, 5000) });
+          const boosted = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 3500, 600, 2000) });
           await pc.setLocalDescription(boosted);
-          applyRelayBitrate(pc, 8000000);
+          applyRelayBitrate(pc, 3500000);
           const curZoom = devId.startsWith('wcam-offline:') ? (offlineControlWcamZoom.get(devId.split(':')[1] || '1') || 1) : 1;
           wcamRelayChan.postMessage({
             type: 'relay-offer',
@@ -1562,6 +1562,8 @@
           tr.setCodecPreferences(rankVideoCodecs(caps.codecs));
         }
       }
+      // Receive phone camera microphone audio (kept muted on TV speakers; routed cleanly to Live TV Service Recorder!)
+      pc.addTransceiver('audio', { direction: 'recvonly' });
     } catch (_) {}
 
     let offerWatchdogTimer = null;
@@ -1574,10 +1576,18 @@
           if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 50;
         }
       } catch (_) {}
-      const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      let stream = offlineControlWcamStreams.get(cleanSlot);
+      if (ev.streams && ev.streams[0]) {
+        stream = ev.streams[0];
+      } else {
+        if (!stream) stream = new MediaStream();
+        if (ev.track && !stream.getTracks().some(t => t.id === ev.track.id)) {
+          stream.addTrack(ev.track);
+        }
+      }
       offlineControlWcamStreams.set(cleanSlot, stream);
-      attachOfflineStreamToActiveTargets(cleanSlot, stream);
-      if (ev.track) {
+      if (ev.track && ev.track.kind === 'video') {
+        attachOfflineStreamToActiveTargets(cleanSlot, stream);
         ev.track.onunmute = () => attachOfflineStreamToActiveTargets(cleanSlot, stream);
         ev.track.onended = () => {
           if (offlineControlWcamPcs.get(cleanSlot) === pc && (state.offlineWirelessCams || []).some(c => String(c.slot) === cleanSlot)) {
@@ -1632,7 +1642,7 @@
     pc.onconnectionstatechange = handlePeerHealthChange;
 
     try {
-      const offer = await pc.createOffer({ offerToReceiveVideo: true });
+      const offer = await pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: true });
       const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 3800, 300, 1500) });
       await pc.setLocalDescription(boostedOffer);
       await sendControlCamSignal({
@@ -1897,6 +1907,15 @@
             if (state.cameraDisplaySectionOpen) renderCameraDisplaySection();
           } else if (msg.type === 'cam-left' && msg.slot) {
             const slot = String(msg.slot);
+            // If this wasn't an explicit user Stop ('bye') AND our direct WebRTC video is STILL actively connected,
+            // NEVER kill a live camera just because SSE dropped!
+            const livePc = offlineControlWcamPcs.get(slot);
+            const liveSt = livePc ? (livePc.iceConnectionState || livePc.connectionState) : '';
+            const liveStream = offlineControlWcamStreams.get(slot);
+            const hasActiveVideo = !!(livePc && (liveSt === 'connected' || liveSt === 'completed') && liveStream && liveStream.getVideoTracks().some(t => t.readyState === 'live'));
+            if (!msg.explicit && hasActiveVideo) {
+              return;
+            }
             state.offlineWirelessCams = state.offlineWirelessCams.filter(c => String(c.slot) !== slot);
             const oldPc = offlineControlWcamPcs.get(slot);
             if (oldPc) { try { oldPc.close(); } catch (_) {} offlineControlWcamPcs.delete(slot); }
@@ -8516,44 +8535,123 @@
       });
     }
 
-    playTrack(track) {
-      if (!track) return;
-      this.stop(true);
-      this.activeTrack = track;
+    playDrumHit(type, time) {
+      if (!this.ctx || !this.masterGain) return;
+      try {
+        if (type === 'kick') {
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(145, time);
+          osc.frequency.exponentialRampToValueAtTime(42, time + 0.14);
+          g.gain.setValueAtTime(0.45, time);
+          g.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+          osc.connect(g); g.connect(this.masterGain);
+          osc.start(time); osc.stop(time + 0.2);
+          this.activeNodes.add(osc);
+          osc.onended = () => { this.activeNodes.delete(osc); try { osc.disconnect(); g.disconnect(); } catch (_) {} };
+        } else if (type === 'snare' || type === 'hat' || type === 'shaker') {
+          const dur = type === 'snare' ? 0.14 : (type === 'hat' ? 0.05 : 0.035);
+          const bufLen = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+          const buf = this.ctx.createBuffer(1, bufLen, this.ctx.sampleRate);
+          const data = buf.getChannelData(0);
+          for (let i = 0; i < bufLen; i++) data[i] = (Math.random() * 2 - 1);
+          const src = this.ctx.createBufferSource();
+          src.buffer = buf;
+          const flt = this.ctx.createBiquadFilter();
+          flt.type = type === 'snare' ? 'bandpass' : 'highpass';
+          flt.frequency.setValueAtTime(type === 'snare' ? 1800 : (type === 'hat' ? 6800 : 8500), time);
+          const g = this.ctx.createGain();
+          const peak = type === 'snare' ? 0.24 : (type === 'hat' ? 0.10 : 0.07);
+          g.gain.setValueAtTime(peak, time);
+          g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+          src.connect(flt); flt.connect(g); g.connect(this.masterGain);
+          src.start(time); src.stop(time + dur + 0.01);
+          this.activeNodes.add(src);
+          src.onended = () => { this.activeNodes.delete(src); try { src.disconnect(); flt.disconnect(); g.disconnect(); } catch (_) {} };
+        }
+      } catch (_) {}
+    }
 
-      // 1. Stream real recorded YouTube instrumental audio via ZionCast localhost embed proxy when online
-      const ytFrame = document.getElementById('pad-yt-audio-frame');
-      if (ytFrame && track.ytId && navigator.onLine !== false) {
-        this.isYoutubeMode = true;
-        const port = (state.wcamServerInfo && state.wcamServerInfo.port) ? state.wcamServerInfo.port : 3000;
-        const embedUrl = `http://127.0.0.1:${port}/embed?v=${encodeURIComponent(track.ytId)}&autoplay=1&mute=0&loop=1`;
-        ytFrame.src = embedUrl;
-        const targetVol = Math.round(this.volume * 100);
-        const sendVol = () => {
-          try { ytFrame.contentWindow.postMessage({ type: 'yt-volume', volume: targetVol }, '*'); } catch (_) {}
-        };
-        ytFrame.onload = () => {
-          sendVol();
-          setTimeout(sendVol, 900);
-        };
-        return;
+    stopOfflineSynthOnly() {
+      if (this.stepTimer) {
+        clearInterval(this.stepTimer);
+        this.stepTimer = null;
       }
+      if (this.masterGain && this.ctx) {
+        const oldGain = this.masterGain;
+        const oldNodes = Array.from(this.activeNodes);
+        this.masterGain = null;
+        this.activeNodes.clear();
+        const now = this.ctx.currentTime;
+        try {
+          oldGain.gain.cancelScheduledValues(now);
+          oldGain.gain.setValueAtTime(Math.max(0.0001, oldGain.gain.value), now);
+          oldGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+        } catch (_) {}
+        setTimeout(() => {
+          oldNodes.forEach(n => { try { n.stop(); n.disconnect(); } catch (_) {} });
+          try { oldGain.disconnect(); } catch (_) {}
+        }, 420);
+      }
+    }
 
-      // 2. Automatic 100%-offline fallback (Rhodes EP + Worship Pad + Sub Bass) if church has no internet
-      this.isYoutubeMode = false;
+    startOfflineSynth(track) {
+      if (!track || !this.activeTrack || this.activeTrack.id !== track.id) return;
+      if (this.stepTimer) return; // already running
       this.initAudio();
       this.chordIdx = 0;
       this.beatIdx = 0;
 
       const mg = this.ctx.createGain();
       mg.gain.setValueAtTime(0.0001, this.ctx.currentTime);
-      mg.gain.exponentialRampToValueAtTime(Math.max(0.0001, this.volume * 0.52), this.ctx.currentTime + 0.6);
+      mg.gain.exponentialRampToValueAtTime(Math.max(0.0001, this.volume * 0.52), this.ctx.currentTime + 0.4);
       mg.connect(this.ctx.destination);
       this.masterGain = mg;
 
+      const isPraise = (track.bpm || 66) >= 100;
       const beatSec = 60 / (track.bpm || 66);
-      const barSec = beatSec * 4;
 
+      if (isPraise) {
+        // High-energy African church praise groove (16th-note kick/snare/shaker + upbeat chords)
+        const stepSec = beatSec / 2; // 8th-note steps
+        const tickPraise = () => {
+          if (!this.activeTrack || this.activeTrack.id !== track.id || !this.ctx) return;
+          const now = this.ctx.currentTime + 0.02;
+          const chord = track.chords[this.chordIdx % track.chords.length];
+          const s = this.beatIdx % 8;
+          // Afro-highlife / Makossa praise drum pattern
+          if (s === 0 || s === 3 || s === 4 || s === 6) this.playDrumHit('kick', now);
+          if (s === 2 || s === 6) this.playDrumHit('snare', now);
+          this.playDrumHit(s % 2 === 0 ? 'hat' : 'shaker', now);
+          if (s === 0 || s === 3 || s === 6) {
+            chord.notes.slice(0, 3).forEach((n, idx) => {
+              this.playRhodesNote(n, now + idx * 0.012, stepSec * 1.4, 0.13);
+            });
+          }
+          if (s === 0 || s === 4) {
+            const bOsc = this.ctx.createOscillator();
+            const bG = this.ctx.createGain();
+            bOsc.type = 'triangle';
+            bOsc.frequency.setValueAtTime(this.midiToFreq(chord.bass), now);
+            bG.gain.setValueAtTime(0.28, now);
+            bG.gain.exponentialRampToValueAtTime(0.001, now + stepSec * 1.8);
+            bOsc.connect(bG); bG.connect(this.masterGain);
+            bOsc.start(now); bOsc.stop(now + stepSec * 1.9);
+            this.activeNodes.add(bOsc);
+            bOsc.onended = () => { this.activeNodes.delete(bOsc); try { bOsc.disconnect(); bG.disconnect(); } catch (_) {} };
+          }
+          this.beatIdx++;
+          if (this.beatIdx % 8 === 0) {
+            this.chordIdx = (this.chordIdx + 1) % track.chords.length;
+          }
+        };
+        tickPraise();
+        this.stepTimer = setInterval(tickPraise, Math.round(stepSec * 1000));
+        return;
+      }
+
+      const barSec = beatSec * 4;
       const tick = () => {
         if (!this.activeTrack || this.activeTrack.id !== track.id || !this.ctx) return;
         const now = this.ctx.currentTime + 0.03;
@@ -8561,22 +8659,18 @@
         const b = this.beatIdx % 4;
 
         if (b === 0) {
-          // Downbeat: Lush worship pad + sub bass + warm rolled gospel Rhodes chord
           this.playChordPadAndBass(chord, now, barSec);
           chord.notes.forEach((n, idx) => {
             this.playRhodesNote(n, now + idx * 0.045, barSec * 0.92, 0.16 - idx * 0.015);
           });
         } else if (b === 1) {
-          // Gentle upper arpeggio voice
           this.playRhodesNote(chord.notes[2], now, beatSec * 2.2, 0.12);
           this.playRhodesNote(chord.notes[4] || (chord.notes[0] + 12), now + beatSec * 0.5, beatSec * 2.0, 0.11);
         } else if (b === 2) {
-          // Expressive mid-bar worship swell & chime
           this.playRhodesNote(chord.notes[1], now, beatSec * 2.4, 0.13);
           this.playRhodesNote(chord.notes[3], now + 0.05, beatSec * 2.4, 0.12);
           this.playRhodesNote((chord.notes[4] || chord.notes[2]) + 12, now + beatSec * 0.5, beatSec * 1.8, 0.07);
         } else if (b === 3) {
-          // Soft passing arpeggio into next chord
           this.playRhodesNote(chord.notes[3], now, beatSec * 1.6, 0.11);
           this.playRhodesNote(chord.notes[2], now + beatSec * 0.5, beatSec * 1.4, 0.10);
         }
@@ -8591,7 +8685,87 @@
       this.stepTimer = setInterval(tick, Math.round(beatSec * 1000));
     }
 
+    notifyYoutubePlaying() {
+      if (this.ytStartWatchdog) {
+        clearTimeout(this.ytStartWatchdog);
+        this.ytStartWatchdog = null;
+      }
+      this.stopOfflineSynthOnly();
+    }
+
+    notifyYoutubeError() {
+      if (this.ytStartWatchdog) {
+        clearTimeout(this.ytStartWatchdog);
+        this.ytStartWatchdog = null;
+      }
+      if (this.activeTrack) {
+        this.isYoutubeMode = false;
+        const ytFrame = document.getElementById('pad-yt-audio-frame');
+        if (ytFrame) {
+          try { ytFrame.contentWindow.postMessage({ type: 'yt-stop' }, '*'); } catch (_) {}
+        }
+        this.startOfflineSynth(this.activeTrack);
+      }
+    }
+
+    playTrack(track) {
+      if (!track) return;
+      if (this.ytStartWatchdog) {
+        clearTimeout(this.ytStartWatchdog);
+        this.ytStartWatchdog = null;
+      }
+      this.stopOfflineSynthOnly();
+      if (this.ytFadeTimer) {
+        clearInterval(this.ytFadeTimer);
+        this.ytFadeTimer = null;
+      }
+      this.activeTrack = track;
+
+      // 1. Stream YouTube audio-first (vq=small = 10x smaller & 5x faster!) and reuse loaded iframe via yt-load
+      const ytFrame = document.getElementById('pad-yt-audio-frame');
+      if (ytFrame && track.ytId && navigator.onLine !== false) {
+        this.isYoutubeMode = true;
+        const port = (state.wcamServerInfo && state.wcamServerInfo.port) ? state.wcamServerInfo.port : 3000;
+        const targetVol = Math.round(this.volume * 100);
+        const alreadyLoadedProxy = this.ytProxyLoaded && ytFrame.src && ytFrame.src.includes(`127.0.0.1:${port}/embed`);
+        if (alreadyLoadedProxy && ytFrame.contentWindow) {
+          try {
+            ytFrame.contentWindow.postMessage({ type: 'yt-load', vid: track.ytId, volume: targetVol }, '*');
+          } catch (_) {
+            ytFrame.src = `http://127.0.0.1:${port}/embed?v=${encodeURIComponent(track.ytId)}&autoplay=1&mute=0&loop=1&vq=small`;
+          }
+        } else {
+          const embedUrl = `http://127.0.0.1:${port}/embed?v=${encodeURIComponent(track.ytId)}&autoplay=1&mute=0&loop=1&vq=small`;
+          ytFrame.onload = () => {
+            this.ytProxyLoaded = true;
+            try { ytFrame.contentWindow.postMessage({ type: 'yt-volume', volume: targetVol }, '*'); } catch (_) {}
+            setTimeout(() => {
+              try { ytFrame.contentWindow.postMessage({ type: 'yt-volume', volume: targetVol }, '*'); } catch (_) {}
+            }, 600);
+          };
+          ytFrame.src = embedUrl;
+        }
+        // Automatic 4.5s startup watchdog: if YouTube is slow or blocked on church Wi-Fi, kick in instant local groove!
+        const expectedId = track.id;
+        this.ytStartWatchdog = setTimeout(() => {
+          this.ytStartWatchdog = null;
+          if (this.activeTrack && this.activeTrack.id === expectedId && !this.isPaused) {
+            this.startOfflineSynth(track);
+          }
+        }, 4500);
+        return;
+      }
+
+      // 2. Instant 100%-offline built-in groove/worship synth if church has no internet
+      this.isYoutubeMode = false;
+      this.startOfflineSynth(track);
+    }
+
     stop(immediate = false) {
+      if (this.ytStartWatchdog) {
+        clearTimeout(this.ytStartWatchdog);
+        this.ytStartWatchdog = null;
+      }
       if (this.stepTimer) {
         clearInterval(this.stepTimer);
         this.stepTimer = null;
@@ -8606,7 +8780,6 @@
         this.isYoutubeMode = false;
         if (immediate) {
           try { ytFrame.contentWindow.postMessage({ type: 'yt-stop' }, '*'); } catch (_) {}
-          ytFrame.src = 'about:blank';
         } else {
           let curVol = Math.round(this.volume * 100);
           this.ytFadeTimer = setInterval(() => {
@@ -8616,7 +8789,6 @@
               clearInterval(this.ytFadeTimer);
               this.ytFadeTimer = null;
               try { ytFrame.contentWindow.postMessage({ type: 'yt-stop' }, '*'); } catch (_) {}
-              ytFrame.src = 'about:blank';
             }
           }, 120);
         }
@@ -8708,6 +8880,11 @@
     let recorder = null;
     let captureVideoStream = null;
     let captureAudioStream = null;
+    let recAudioCtx = null;
+    let recAudioDest = null;
+    let recPhoneSourceNode = null;
+    let recPhoneActiveTrackId = '';
+    let recPhoneSyncInterval = null;
     let isRecording = false;
     let isPaused = false;
     let elapsedMs = 0;
@@ -8733,25 +8910,32 @@
 
     async function refreshAudioInputs() {
       if (!selAudio || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
-      const prevVal = selAudio.value || 'default';
+      const prevVal = selAudio.value || 'phone-auto';
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         const inputs = devices.filter(d => d.kind === 'audioinput');
         selAudio.innerHTML = '';
-        const optDef = document.createElement('option');
-        optDef.value = 'default';
-        optDef.textContent = 'Default Mic / USB Mixer (Auto-Fallback)';
-        selAudio.appendChild(optDef);
+        const presets = [
+          { value: 'phone-auto', label: '📹 Phone Camera Mic (Auto-Follow Live Cam)' },
+          { value: 'phone-and-mic', label: '📹 Phone Camera + 💻 Laptop/Mixer (Mixed)' },
+          { value: 'default', label: '💻 Laptop Mic / USB Mixer Only' }
+        ];
+        presets.forEach(p => {
+          const opt = document.createElement('option');
+          opt.value = p.value;
+          opt.textContent = p.label;
+          selAudio.appendChild(opt);
+        });
         inputs.forEach((dev, idx) => {
           if (!dev.deviceId || dev.deviceId === 'default' || dev.deviceId === 'communications') return;
           const opt = document.createElement('option');
           opt.value = dev.deviceId;
-          opt.textContent = dev.label || `Audio Input ${idx + 1}`;
+          opt.textContent = `🎙️ ${dev.label || `Audio Input ${idx + 1}`}`;
           selAudio.appendChild(opt);
         });
         const optNone = document.createElement('option');
         optNone.value = 'none';
-        optNone.textContent = 'No Audio (Video Only)';
+        optNone.textContent = '🔇 No Audio (Video Only)';
         selAudio.appendChild(optNone);
         if (Array.from(selAudio.options).some(o => o.value === prevVal)) {
           selAudio.value = prevVal;
@@ -8823,8 +9007,59 @@
       if (selAudio) selAudio.disabled = isRecording;
     }
 
+    function findLivePhoneCameraAudioTrack() {
+      // Never record a phone whose operator is currently pressing the private Crew Intercom Mic button!
+      const isCrewTalking = (slot) => crewMicPcs.has(String(slot)) || crewIncomingAudioEls.has(String(slot));
+      // 1. Prefer whichever wireless phone camera is currently LIVE on TV (unless its operator is talking on intercom)
+      if (state.cameraEnabled && state.cameraDeviceId && String(state.cameraDeviceId).startsWith('wcam-offline:')) {
+        const liveSlot = String(state.cameraDeviceId).split(':')[1] || '1';
+        if (!isCrewTalking(liveSlot)) {
+          const liveStream = offlineControlWcamStreams.get(liveSlot);
+          const liveAudio = liveStream && liveStream.getAudioTracks().find(t => t.readyState === 'live');
+          if (liveAudio) return liveAudio;
+        }
+      }
+      // 2. Otherwise pick the first connected wireless phone camera with live audio that isn't on private intercom
+      for (const [slot, stream] of offlineControlWcamStreams.entries()) {
+        if (isCrewTalking(slot)) continue;
+        const aTrack = stream && stream.getAudioTracks().find(t => t.readyState === 'live');
+        if (aTrack) return aTrack;
+      }
+      return null;
+    }
+
+    function syncPhoneCameraAudioIntoMixer() {
+      if (!recAudioCtx || !recAudioDest) return;
+      const track = findLivePhoneCameraAudioTrack();
+      const nextId = track ? track.id : '';
+      if (nextId === recPhoneActiveTrackId) return;
+      if (recPhoneSourceNode) {
+        try { recPhoneSourceNode.disconnect(); } catch (_) {}
+        recPhoneSourceNode = null;
+      }
+      recPhoneActiveTrackId = nextId;
+      if (track) {
+        try {
+          const singleStream = new MediaStream([track]);
+          recPhoneSourceNode = recAudioCtx.createMediaStreamSource(singleStream);
+          recPhoneSourceNode.connect(recAudioDest);
+        } catch (_) {}
+      }
+    }
+
     function cleanupStreams() {
       if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+      if (recPhoneSyncInterval) { clearInterval(recPhoneSyncInterval); recPhoneSyncInterval = null; }
+      if (recPhoneSourceNode) {
+        try { recPhoneSourceNode.disconnect(); } catch (_) {}
+        recPhoneSourceNode = null;
+      }
+      recPhoneActiveTrackId = '';
+      if (recAudioCtx) {
+        try { recAudioCtx.close(); } catch (_) {}
+        recAudioCtx = null;
+      }
+      recAudioDest = null;
       if (captureVideoStream) {
         captureVideoStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
         captureVideoStream = null;
@@ -8855,32 +9090,99 @@
         const capH = is1080 ? 1080 : 720;
         const videoBps = is1080 ? 6000000 : 3500000;
 
-        captureVideoStream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: {
-            mandatory: {
-              chromeMediaSource: src.mediaSource || 'tab',
-              chromeMediaSourceId: src.sourceId,
-              maxWidth: capW,
-              maxHeight: capH,
-              maxFrameRate: 30
+        const mediaSrcType = src.mediaSource || 'tab';
+        // Capture BOTH Live TV video AND direct Live TV audio (videos, YouTube, media playing on TV!)
+        try {
+          captureVideoStream = await navigator.mediaDevices.getUserMedia({
+            audio: mediaSrcType === 'tab' ? {
+              mandatory: {
+                chromeMediaSource: 'tab',
+                chromeMediaSourceId: src.sourceId
+              }
+            } : false,
+            video: {
+              mandatory: {
+                chromeMediaSource: mediaSrcType,
+                chromeMediaSourceId: src.sourceId,
+                maxWidth: capW,
+                maxHeight: capH,
+                maxFrameRate: 30
+              }
             }
-          }
-        });
+          });
+        } catch (_) {
+          // Safe fallback to video-only tab capture if audio capture isn't supported on this device
+          captureVideoStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              mandatory: {
+                chromeMediaSource: mediaSrcType,
+                chromeMediaSourceId: src.sourceId,
+                maxWidth: capW,
+                maxHeight: capH,
+                maxFrameRate: 30
+              }
+            }
+          });
+        }
 
         const tracks = [...captureVideoStream.getVideoTracks()];
-        const audioChoice = selAudio ? selAudio.value : 'default';
+        const tvTabAudioTracks = captureVideoStream.getAudioTracks();
+        const audioChoice = selAudio ? selAudio.value : 'phone-auto';
         let audioIncluded = false;
-        if (audioChoice !== 'none') {
+        let audioSummary = '';
+
+        if (audioChoice !== 'none' || tvTabAudioTracks.length > 0) {
           try {
-            const audioConstraints = audioChoice === 'default'
-              ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-              : { deviceId: { exact: audioChoice }, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-            captureAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-            captureAudioStream.getAudioTracks().forEach(t => tracks.push(t));
-            audioIncluded = true;
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            recAudioCtx = new AudioCtx();
+            if (recAudioCtx.state === 'suspended') await recAudioCtx.resume().catch(() => {});
+            recAudioDest = recAudioCtx.createMediaStreamDestination();
+            // Silent clock oscillator keeps Opus audio stream continuous across camera switches
+            const keepOsc = recAudioCtx.createOscillator();
+            const keepGain = recAudioCtx.createGain();
+            keepGain.gain.value = 0.00001;
+            keepOsc.connect(keepGain);
+            keepGain.connect(recAudioDest);
+            keepOsc.start();
+
+            // 1. Always mix in direct Live TV screen audio (videos, YouTube, media shown on TV)
+            if (tvTabAudioTracks.length > 0 && audioChoice !== 'none') {
+              try {
+                const tvAudioStream = new MediaStream(tvTabAudioTracks);
+                const tvNode = recAudioCtx.createMediaStreamSource(tvAudioStream);
+                tvNode.connect(recAudioDest);
+              } catch (_) {}
+            }
+
+            // 2. Mix in Phone Camera Mic (auto-follows live camera, auto-mutes during private Crew Intercom!)
+            if (audioChoice === 'phone-auto' || audioChoice === 'phone-and-mic') {
+              syncPhoneCameraAudioIntoMixer();
+              recPhoneSyncInterval = setInterval(syncPhoneCameraAudioIntoMixer, 500);
+            }
+
+            // 3. Mix in Laptop / Church USB Mixer Mic when selected
+            if (audioChoice === 'phone-and-mic' || (audioChoice !== 'none' && audioChoice !== 'phone-auto')) {
+              try {
+                const audioConstraints = (audioChoice === 'default' || audioChoice === 'phone-and-mic')
+                  ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+                  : { deviceId: { exact: audioChoice }, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+                captureAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+                const micNode = recAudioCtx.createMediaStreamSource(captureAudioStream);
+                micNode.connect(recAudioDest);
+              } catch (_) {}
+            }
+
+            const mixedAudioTracks = recAudioDest.stream.getAudioTracks();
+            if (mixedAudioTracks.length && audioChoice !== 'none') {
+              mixedAudioTracks.forEach(t => tracks.push(t));
+              audioIncluded = true;
+              audioSummary = audioChoice === 'phone-and-mic'
+                ? ' + TV, Phone Cam & Mixer'
+                : (audioChoice === 'phone-auto' ? ' + TV & Phone Cam Audio' : ' + TV & Mic/Mixer');
+            }
           } catch (_) {
-            showToast('ℹ️ No mic/mixer detected — recording Live TV video only.');
+            showToast('ℹ️ Could not initialize audio mixer — recording video only.');
           }
         }
 
@@ -8947,7 +9249,7 @@
         }, 500);
 
         syncRecUI();
-        showToast(`⏺ Recording Live TV Output (${is1080 ? '1080p' : '720p'}${audioIncluded ? ' + Audio' : ''})`);
+        showToast(`⏺ Recording Live TV Output (${is1080 ? '1080p' : '720p'}${audioSummary || (audioIncluded ? ' + Audio' : '')})`);
       } catch (err) {
         cleanupStreams();
         isRecording = false;
@@ -9166,7 +9468,19 @@
 
     window.addEventListener('message', (ev) => {
       const d = ev && ev.data;
-      if (!d || d.type !== 'yt-progress' || !worshipInstPlayer.isYoutubeMode) return;
+      if (!d) return;
+      if (d.type === 'yt-playing') {
+        worshipInstPlayer.notifyYoutubePlaying();
+        return;
+      }
+      if (d.type === 'yt-error') {
+        worshipInstPlayer.notifyYoutubeError();
+        return;
+      }
+      if (d.type !== 'yt-progress' || !worshipInstPlayer.isYoutubeMode) return;
+      if (d.playerState === 1) {
+        worshipInstPlayer.notifyYoutubePlaying();
+      }
       if (typeof d.duration === 'number' && d.duration > 0) {
         lastKnownDuration = d.duration;
         if (naijaTimeDur) naijaTimeDur.textContent = fmtSec(d.duration);
@@ -10677,7 +10991,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.7';
+          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.8';
         }
       } catch (err) {
         console.warn('Update check warning:', err);

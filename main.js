@@ -478,26 +478,60 @@ app.whenReady().then(async () => {
 
   createControlWindow();
 
-  // Monitor physical display plug/unplug events
+  // Monitor physical & wireless (Miracast / Cast to TV) display plug/unplug/resize events
+  let castResizeTimer = null;
   screen.on('display-added', (event, newDisplay) => {
     if (controlWindow && !controlWindow.isDestroyed()) {
       controlWindow.webContents.send('displays-changed', getDisplayInfo());
     }
-    // Auto-launch display on newly connected projector/TV
+    // Wait 900ms so Windows Miracast / Cast to TV finishes initializing virtual display bounds
     setTimeout(() => {
-      launchDisplayWindow(newDisplay.id);
-    }, 600);
+      try {
+        launchDisplayWindow(newDisplay.id);
+      } catch (_) {}
+    }, 900);
   });
 
   screen.on('display-removed', () => {
+    const displays = screen.getAllDisplays();
+    if (displays.length <= 1 && displayWindow && !displayWindow.isDestroyed()) {
+      // Prevent a dropped wireless TV cast from snapping fullscreen over the operator's laptop Control Desk!
+      try {
+        displayWindow.setAlwaysOnTop(false);
+        displayWindow.setFullScreen(false);
+        displayWindow.hide();
+      } catch (_) {}
+      if (controlWindow && !controlWindow.isDestroyed()) {
+        controlWindow.webContents.send('display-status-changed', false);
+      }
+    }
     if (controlWindow && !controlWindow.isDestroyed()) {
       controlWindow.webContents.send('displays-changed', getDisplayInfo());
     }
   });
 
-  screen.on('display-metrics-changed', () => {
+  screen.on('display-metrics-changed', (_event, changedDisplay, changedMetrics) => {
     if (controlWindow && !controlWindow.isDestroyed()) {
       controlWindow.webContents.send('displays-changed', getDisplayInfo());
+    }
+    // When Cast to TV / Miracast negotiates resolution or DPI scaling, re-fit Display 2 cleanly
+    if (displayWindow && !displayWindow.isDestroyed() && displayWindow.isVisible()) {
+      const primary = screen.getPrimaryDisplay();
+      const displays = screen.getAllDisplays();
+      const extDisp = displays.find(d => d.id === changedDisplay.id && d.id !== primary.id)
+        || displays.find(d => d.id !== primary.id);
+      if (extDisp && Array.isArray(changedMetrics) && (changedMetrics.includes('bounds') || changedMetrics.includes('workArea') || changedMetrics.includes('scaleFactor'))) {
+        if (castResizeTimer) clearTimeout(castResizeTimer);
+        castResizeTimer = setTimeout(() => {
+          castResizeTimer = null;
+          if (!displayWindow || displayWindow.isDestroyed() || !displayWindow.isVisible()) return;
+          try {
+            displayWindow.setFullScreen(false);
+            displayWindow.setBounds(extDisp.bounds);
+            displayWindow.setFullScreen(true);
+          } catch (_) {}
+        }, 300);
+      }
     }
   });
 
@@ -904,7 +938,7 @@ ipcMain.handle('search-songs-online', async (event, query) => {
     const lrcResp = await fetch(lrcUrl, {
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'ZionCast/1.7.7 (Church Presentation Software)'
+        'User-Agent': 'ZionCast/1.7.8 (Church Presentation Software)'
       },
       signal: AbortSignal.timeout(12000)
     });

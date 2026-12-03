@@ -12,14 +12,15 @@
     root.ZionCameraStabilizer = api;
   }
 })(typeof window !== 'undefined' ? window : globalThis, function () {
-  const ANALYSIS_W = 96;
-  const ANALYSIS_H = 54;
+  // Compact 48x27 analysis grid (4x faster GPU->CPU readback, zero main-thread stutter)
+  const ANALYSIS_W = 48;
+  const ANALYSIS_H = 27;
 
   const PRESETS = {
     off: { key: 'off', label: 'Off', overscan: 1.0, radius: 0, panFollow: 1.0, damp: 0.0, centerPull: 1.0 },
-    light: { key: 'light', label: 'Light', overscan: 1.08, radius: 5, panFollow: 0.16, damp: 0.72, centerPull: 0.04 },
-    medium: { key: 'medium', label: 'Medium', overscan: 1.14, radius: 7, panFollow: 0.10, damp: 0.80, centerPull: 0.025 },
-    strong: { key: 'strong', label: 'Strong', overscan: 1.22, radius: 9, panFollow: 0.06, damp: 0.86, centerPull: 0.015 }
+    light: { key: 'light', label: 'Light', overscan: 1.07, radius: 3, panFollow: 0.16, damp: 0.70, centerPull: 0.04 },
+    medium: { key: 'medium', label: 'Medium', overscan: 1.12, radius: 4, panFollow: 0.10, damp: 0.78, centerPull: 0.025 },
+    strong: { key: 'strong', label: 'Strong', overscan: 1.18, radius: 5, panFollow: 0.06, damp: 0.85, centerPull: 0.015 }
   };
 
   function clamp(val, min, max) {
@@ -140,42 +141,44 @@
       return { dx: 0, dy: 0, confidence: 0 };
     }
 
-    // Stage 1: Coarse 2px search
-    let coarseBestDx = 0;
-    let coarseBestDy = 0;
-    let coarseBestSad = Infinity;
-    let zeroSad = sadAtOffset(prevLuma, currLuma, width, height, margin, 2, 0, 0);
-    let totalSad = 0;
-    let candidates = 0;
+    // Constant-time 3-step Diamond Search (~15 SAD checks total regardless of Light/Medium/Strong!)
+    let bestDx = 0;
+    let bestDy = 0;
+    const zeroSad = sadAtOffset(prevLuma, currLuma, width, height, margin, 2, 0, 0);
+    let bestSad = zeroSad;
+    let totalSad = zeroSad;
+    let candidates = 1;
 
-    for (let dy = -r; dy <= r; dy += 2) {
-      for (let dx = -r; dx <= r; dx += 2) {
-        const sad = sadAtOffset(prevLuma, currLuma, width, height, margin, 2, dx, dy);
+    let stepSize = Math.max(1, Math.min(4, Math.ceil(r / 2)));
+    while (stepSize >= 1) {
+      let improved = false;
+      const dirs = [
+        [-stepSize, 0], [stepSize, 0], [0, -stepSize], [0, stepSize],
+        [-stepSize, -stepSize], [stepSize, -stepSize], [-stepSize, stepSize], [stepSize, stepSize]
+      ];
+      let nextDx = bestDx;
+      let nextDy = bestDy;
+      for (let i = 0; i < dirs.length; i++) {
+        const cx = clamp(bestDx + dirs[i][0], -r, r);
+        const cy = clamp(bestDy + dirs[i][1], -r, r);
+        if (cx === bestDx && cy === bestDy) continue;
+        const sad = sadAtOffset(prevLuma, currLuma, width, height, margin, stepSize > 1 ? 2 : 1, cx, cy);
         totalSad += sad;
         candidates++;
-        if (sad < coarseBestSad) {
-          coarseBestSad = sad;
-          coarseBestDx = dx;
-          coarseBestDy = dy;
-        }
-      }
-    }
-
-    // Stage 2: Fine 1px refinement around coarse best
-    let bestDx = coarseBestDx;
-    let bestDy = coarseBestDy;
-    let bestSad = Infinity;
-
-    for (let oy = -1; oy <= 1; oy++) {
-      for (let ox = -1; ox <= 1; ox++) {
-        const dx = clamp(coarseBestDx + ox, -r, r);
-        const dy = clamp(coarseBestDy + oy, -r, r);
-        const sad = sadAtOffset(prevLuma, currLuma, width, height, margin, 1, dx, dy);
         if (sad < bestSad) {
           bestSad = sad;
-          bestDx = dx;
-          bestDy = dy;
+          nextDx = cx;
+          nextDy = cy;
+          improved = true;
         }
+      }
+      bestDx = nextDx;
+      bestDy = nextDy;
+      if (!improved) {
+        if (stepSize === 1) break;
+        stepSize = Math.floor(stepSize / 2);
+      } else if (stepSize === 1) {
+        break;
       }
     }
 
@@ -255,6 +258,7 @@
     let prevLuma = null;
     let currLuma = new Uint8Array(ANALYSIS_W * ANALYSIS_H);
     let lastVideoTime = -1;
+    let lastAnalyzeMs = 0;
     let level = 'off';
     let zoom = 1;
     let rafId = 0;
@@ -317,9 +321,12 @@
         return;
       }
       if (ctx && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0 && !videoEl.paused) {
+        const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         const curTime = videoEl.currentTime;
-        if (curTime !== lastVideoTime) {
+        // Throttle GPU->CPU readback to ~15fps (every 65ms) so hardware video decoding never stalls
+        if (curTime !== lastVideoTime && (nowMs - lastAnalyzeMs) >= 65) {
           lastVideoTime = curTime;
+          lastAnalyzeMs = nowMs;
           try {
             ctx.drawImage(videoEl, 0, 0, ANALYSIS_W, ANALYSIS_H);
             const imgData = ctx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H);

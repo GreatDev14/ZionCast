@@ -74,7 +74,7 @@
         </button>
         <button id="btn-check-updates" class="btn-header-neutral btn-version-pill" title="Check GitHub for latest ZionCast updates">
           <span id="update-badge-icon">🔄</span>
-          <span id="update-badge-text">v1.7.7</span>
+          <span id="update-badge-text">v1.7.8</span>
         </button>
       </div>
     </div>
@@ -1422,7 +1422,7 @@ My chains are gone, I've been set free..."></textarea>
       <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px;">
         <div id="update-modal-banner" style="padding: 12px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: var(--radius-sm);">
           <div style="font-weight: 800; font-size: 0.95rem; color: var(--accent-gold);" id="update-modal-title">Checking for updates...</div>
-          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.7</div>
+          <div style="font-size: 0.78rem; color: var(--text-dim); margin-top: 4px;" id="update-modal-subtitle">Current installed version: v1.7.8</div>
         </div>
         <div id="update-modal-notes-wrap" style="display: none;">
           <label class="form-label" style="margin-bottom: 4px;">What's New in this Release:</label>
@@ -1894,10 +1894,12 @@ My chains are gone, I've been set free..."></textarea>
             </select>
           </div>
           <div class="form-group" style="margin: 0;">
-            <label class="pads-field-lbl">Audio Source (Church Mixer / Mic)</label>
+            <label class="pads-field-lbl">Audio Source (Phone Camera / Mixer)</label>
             <select id="tv-rec-audio-source" class="select-custom pads-studio-select">
-              <option value="default" selected>Default Mic / USB Mixer (Auto-Fallback)</option>
-              <option value="none">No Audio (Video Only)</option>
+              <option value="phone-auto" selected>📹 Phone Camera Mic (Auto-Follow Live Cam)</option>
+              <option value="phone-and-mic">📹 Phone Camera + 💻 Laptop/Mixer (Mixed)</option>
+              <option value="default">💻 Laptop Mic / USB Mixer Only</option>
+              <option value="none">🔇 No Audio (Video Only)</option>
             </select>
           </div>
         </div>
