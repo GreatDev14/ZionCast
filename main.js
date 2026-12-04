@@ -938,7 +938,7 @@ ipcMain.handle('search-songs-online', async (event, query) => {
     const lrcResp = await fetch(lrcUrl, {
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'ZionCast/1.7.8 (Church Presentation Software)'
+        'User-Agent': 'ZionCast/1.7.9 (Church Presentation Software)'
       },
       signal: AbortSignal.timeout(12000)
     });

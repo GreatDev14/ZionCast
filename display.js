@@ -292,27 +292,32 @@
     watermarkWrap.style.opacity = shouldShow ? String(targetOpacity) : '0';
   }
 
-  // Window Resize & Canvas Setup
+  // Window Resize & Canvas Setup (capped at 1280x720 internal backing for silky 30fps Miracast / Cast-to-TV smoothness;
+  // lyrics, scriptures, cameras & media remain native full-resolution GPU layers on top!)
   function resizeCanvas() {
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+    const winW = Math.max(320, window.innerWidth || 1280);
+    const winH = Math.max(180, window.innerHeight || 720);
+    const scale = Math.min(1, 1280 / winW, 720 / winH);
+    canvas.width = Math.round(winW * scale);
+    canvas.height = Math.round(winH * scale);
   }
   window.addEventListener('resize', resizeCanvas);
   resizeCanvas();
 
   // =========================================================================
-  // PROCEDURAL MOTION BACKGROUND ENGINE (60 FPS)
+  // PROCEDURAL MOTION BACKGROUND ENGINE (SILKY 30 FPS CAST-OPTIMIZED PACING)
   // =========================================================================
   let animationFrameId = null;
   let animTime = 0;
+  let lastRenderTs = 0;
 
   // Particles system cache
   const particles = [];
-  const PARTICLE_COUNT = 75;
+  const PARTICLE_COUNT = 60;
   for (let i = 0; i < PARTICLE_COUNT; i++) {
     particles.push({
-      x: Math.random() * window.innerWidth,
-      y: Math.random() * window.innerHeight,
+      x: Math.random() * (canvas.width || 1280),
+      y: Math.random() * (canvas.height || 720),
       radius: Math.random() * 4 + 1.5,
       speedY: Math.random() * 0.7 + 0.3,
       speedX: (Math.random() - 0.5) * 0.4,
@@ -321,9 +326,9 @@
     });
   }
 
-  function renderProceduralLoop() {
+  function renderProceduralLoop(nowTs) {
     // Pause procedural 2D canvas drawing completely when video, image, youtube, blackout, or ANY camera mode (preacher OR worship background) is active.
-    // This frees 100% of GPU & CPU for zero-lag hardware video decoding and camera playback!
+    // This frees 100% of GPU & CPU for zero-lag hardware video decoding, camera playback, and smooth wireless TV casting!
     if (
       state.blackout ||
       state.backgroundType === 'video' ||
@@ -331,11 +336,21 @@
       state.backgroundType === 'youtube' ||
       (state.cameraEnabled && state.cameraMode !== 'none')
     ) {
+      lastRenderTs = nowTs || 0;
       animationFrameId = requestAnimationFrame(renderProceduralLoop);
       return;
     }
 
-    animTime += 0.015;
+    const ts = nowTs || performance.now();
+    // Lock steady 30fps (33ms) pacing so wireless TV casting (Miracast / Win+K) stays buttery smooth with zero encoder stutter
+    if (lastRenderTs && (ts - lastRenderTs) < 32) {
+      animationFrameId = requestAnimationFrame(renderProceduralLoop);
+      return;
+    }
+    const dtSec = lastRenderTs ? Math.min(0.1, (ts - lastRenderTs) / 1000) : 0.033;
+    lastRenderTs = ts;
+
+    animTime += dtSec * 0.9;
     const w = canvas.width;
     const h = canvas.height;
     const bgId = state.backgroundId || 'celestial-clouds';

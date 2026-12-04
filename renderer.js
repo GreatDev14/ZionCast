@@ -8882,6 +8882,8 @@
     let captureAudioStream = null;
     let recAudioCtx = null;
     let recAudioDest = null;
+    let recCompressor = null;
+    let recMicGainNode = null;
     let recPhoneSourceNode = null;
     let recPhoneActiveTrackId = '';
     let recPhoneSyncInterval = null;
@@ -9030,6 +9032,15 @@
 
     function syncPhoneCameraAudioIntoMixer() {
       if (!recAudioCtx || !recAudioDest) return;
+      // STRICT INTERCOM ISOLATION:
+      // 1. If Director Talkback Mic is active, mute Laptop/Mixer mic input so Director <-> Crew talk is NEVER recorded!
+      if (recMicGainNode) {
+        const targetMicGain = state.talkbackActive ? 0 : 1;
+        if (recMicGainNode.gain.value !== targetMicGain) {
+          try { recMicGainNode.gain.setTargetAtTime(targetMicGain, recAudioCtx.currentTime, 0.03); } catch (_) { recMicGainNode.gain.value = targetMicGain; }
+        }
+      }
+      // 2. Auto-follow live phone camera service audio, skipping any phone whose operator is pressing private Crew Intercom Mic!
       const track = findLivePhoneCameraAudioTrack();
       const nextId = track ? track.id : '';
       if (nextId === recPhoneActiveTrackId) return;
@@ -9042,7 +9053,7 @@
         try {
           const singleStream = new MediaStream([track]);
           recPhoneSourceNode = recAudioCtx.createMediaStreamSource(singleStream);
-          recPhoneSourceNode.connect(recAudioDest);
+          recPhoneSourceNode.connect(recCompressor || recAudioDest);
         } catch (_) {}
       }
     }
@@ -9055,6 +9066,8 @@
         recPhoneSourceNode = null;
       }
       recPhoneActiveTrackId = '';
+      recMicGainNode = null;
+      recCompressor = null;
       if (recAudioCtx) {
         try { recAudioCtx.close(); } catch (_) {}
         recAudioCtx = null;
@@ -9138,30 +9151,38 @@
             recAudioCtx = new AudioCtx();
             if (recAudioCtx.state === 'suspended') await recAudioCtx.resume().catch(() => {});
             recAudioDest = recAudioCtx.createMediaStreamDestination();
+            // Broadcast dynamics compressor keeps loud praise + pastor preaching + TV videos smooth and distortion-free
+            recCompressor = recAudioCtx.createDynamicsCompressor();
+            recCompressor.threshold.value = -16;
+            recCompressor.knee.value = 18;
+            recCompressor.ratio.value = 4;
+            recCompressor.attack.value = 0.005;
+            recCompressor.release.value = 0.15;
+            recCompressor.connect(recAudioDest);
+
             // Silent clock oscillator keeps Opus audio stream continuous across camera switches
             const keepOsc = recAudioCtx.createOscillator();
             const keepGain = recAudioCtx.createGain();
             keepGain.gain.value = 0.00001;
             keepOsc.connect(keepGain);
-            keepGain.connect(recAudioDest);
+            keepGain.connect(recCompressor);
             keepOsc.start();
 
-            // 1. Always mix in direct Live TV screen audio (videos, YouTube, media shown on TV)
+            // 1. Always mix in direct Live TV screen audio (videos, YouTube, media shown on TV — zero intercom!)
             if (tvTabAudioTracks.length > 0 && audioChoice !== 'none') {
               try {
                 const tvAudioStream = new MediaStream(tvTabAudioTracks);
                 const tvNode = recAudioCtx.createMediaStreamSource(tvAudioStream);
-                tvNode.connect(recAudioDest);
+                tvNode.connect(recCompressor);
               } catch (_) {}
             }
 
-            // 2. Mix in Phone Camera Mic (auto-follows live camera, auto-mutes during private Crew Intercom!)
+            // 2. Mix in Phone Camera Service Audio (auto-follows live camera, strictly mutes during private Crew Intercom!)
             if (audioChoice === 'phone-auto' || audioChoice === 'phone-and-mic') {
               syncPhoneCameraAudioIntoMixer();
-              recPhoneSyncInterval = setInterval(syncPhoneCameraAudioIntoMixer, 500);
             }
 
-            // 3. Mix in Laptop / Church USB Mixer Mic when selected
+            // 3. Mix in Laptop / Church USB Mixer Mic (auto-mutes whenever Director Talkback Mic is active!)
             if (audioChoice === 'phone-and-mic' || (audioChoice !== 'none' && audioChoice !== 'phone-auto')) {
               try {
                 const audioConstraints = (audioChoice === 'default' || audioChoice === 'phone-and-mic')
@@ -9169,9 +9190,15 @@
                   : { deviceId: { exact: audioChoice }, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
                 captureAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
                 const micNode = recAudioCtx.createMediaStreamSource(captureAudioStream);
-                micNode.connect(recAudioDest);
+                recMicGainNode = recAudioCtx.createGain();
+                recMicGainNode.gain.value = state.talkbackActive ? 0 : 1;
+                micNode.connect(recMicGainNode);
+                recMicGainNode.connect(recCompressor);
               } catch (_) {}
             }
+
+            // Continuously enforce Director Talkback & Crew Mic intercom isolation every 250ms
+            recPhoneSyncInterval = setInterval(syncPhoneCameraAudioIntoMixer, 250);
 
             const mixedAudioTracks = recAudioDest.stream.getAudioTracks();
             if (mixedAudioTracks.length && audioChoice !== 'none') {
@@ -10991,7 +11018,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.8';
+          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.9';
         }
       } catch (err) {
         console.warn('Update check warning:', err);
