@@ -17,8 +17,8 @@
     "dist:linux:deb": "electron-builder --linux deb"
   },
   "devDependencies": {
-    "electron": "^33.4.11",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "org.zioncast.presentation",
@@ -85,5 +85,11 @@
   "dependencies": {
     "node-forge": "^1.4.4",
     "qrcode": "^1.5.4"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "minimatch": "^11.0.8"
+    },
+    "tar": "^8.0.2"
   }
 }

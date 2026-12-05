@@ -9104,10 +9104,11 @@
         const videoBps = is1080 ? 6000000 : 3500000;
 
         const mediaSrcType = src.mediaSource || 'tab';
+        const audioChoice = selAudio ? selAudio.value : 'phone-auto';
         // Capture BOTH Live TV video AND direct Live TV audio (videos, YouTube, media playing on TV!)
         try {
           captureVideoStream = await navigator.mediaDevices.getUserMedia({
-            audio: mediaSrcType === 'tab' ? {
+            audio: (mediaSrcType === 'tab' && audioChoice !== 'none') ? {
               mandatory: {
                 chromeMediaSource: 'tab',
                 chromeMediaSourceId: src.sourceId
@@ -9141,7 +9142,6 @@
 
         const tracks = [...captureVideoStream.getVideoTracks()];
         const tvTabAudioTracks = captureVideoStream.getAudioTracks();
-        const audioChoice = selAudio ? selAudio.value : 'phone-auto';
         let audioIncluded = false;
         let audioSummary = '';
 
