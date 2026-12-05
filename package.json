@@ -83,7 +83,7 @@
     }
   },
   "dependencies": {
-    "node-forge": "^1.4.3",
+    "node-forge": "^1.4.4",
     "qrcode": "^1.5.4"
   }
 }
