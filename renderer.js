@@ -1162,9 +1162,39 @@
     }
   }
 
+  function getOrCreateWcamMirrorImg(videoEl, id) {
+    if (!videoEl || !videoEl.parentElement) return null;
+    let img = document.getElementById(id);
+    if (!img) {
+      img = document.createElement('img');
+      img.id = id;
+      img.className = 'monitor-video-stream';
+      img.alt = '';
+      img.style.display = 'none';
+      videoEl.insertAdjacentElement('afterend', img);
+    }
+    return img;
+  }
+
+  function clearWcamMirrorImages(target = 'both') {
+    if (target === 'live' || target === 'both') {
+      const liveImg = document.getElementById('live-wcam-mirror-img');
+      if (liveImg) liveImg.style.display = 'none';
+    }
+    if (target === 'preview' || target === 'both') {
+      const prevImg = document.getElementById('preview-wcam-mirror-img');
+      if (prevImg) prevImg.style.display = 'none';
+    }
+    if (target === 'both') {
+      document.querySelectorAll('img.wcam-live-mirror-img').forEach(el => { el.style.display = 'none'; });
+    }
+  }
+
   function setMonitorVideoStream(videoEl, stream) {
     if (!videoEl) return;
     if (stream) {
+      if (videoEl === liveVideoStream) clearWcamMirrorImages('live');
+      if (videoEl === previewVideoStream) clearWcamMirrorImages('preview');
       videoEl.muted = true;
       videoEl.playsInline = true;
       if (videoEl.srcObject !== stream) {
@@ -1467,6 +1497,63 @@
         const entry = relayPcs.get(msg.relayId);
         if (entry && entry.pc) { try { entry.pc.close(); } catch (_) {} }
         relayPcs.delete(msg.relayId);
+      } else if (msg.type === 'wcam-live-preview-clear') {
+        clearWcamMirrorImages('both');
+      } else if (msg.type === 'wcam-live-preview-frame' && msg.dataUrl && msg.deviceId) {
+        const devId = String(msg.deviceId);
+        const isLiveMatch = !!(
+          state.cameraEnabled &&
+          state.cameraMode &&
+          state.cameraMode !== 'none' &&
+          String(state.cameraDeviceId || '') === devId
+        );
+        if (!isLiveMatch) {
+          clearWcamMirrorImages('both');
+          return;
+        }
+        const slot = devId.startsWith('wcam-offline:') ? (devId.split(':')[1] || '1') : '';
+        const z = slot ? (offlineControlWcamZoom.get(slot) || 1) : 1;
+        const tf = z > 1.01 ? `scale(${z.toFixed(2)})` : 'none';
+        const liveImg = getOrCreateWcamMirrorImg(liveVideoStream, 'live-wcam-mirror-img');
+        if (liveImg) {
+          liveImg.src = msg.dataUrl;
+          liveImg.style.transformOrigin = 'center center';
+          liveImg.style.transform = tf;
+          liveImg.style.display = 'block';
+        }
+        if (liveVideoStream && liveVideoStream.style.display !== 'none') {
+          liveVideoStream.style.display = 'none';
+        }
+        const shouldMirrorPreview = !selectedViewfinderDeviceId || String(selectedViewfinderDeviceId) === devId;
+        if (shouldMirrorPreview) {
+          const prevImg = getOrCreateWcamMirrorImg(previewVideoStream, 'preview-wcam-mirror-img');
+          if (prevImg) {
+            prevImg.src = msg.dataUrl;
+            prevImg.style.transformOrigin = 'center center';
+            prevImg.style.transform = tf;
+            prevImg.style.display = 'block';
+          }
+          if (previewVideoStream && previewVideoStream.style.display !== 'none') {
+            previewVideoStream.style.display = 'none';
+          }
+        }
+        if (state.cameraDisplaySectionOpen && slot) {
+          const cardVid = document.querySelector(`.camera-card[data-device-id="wcam-offline:${slot}"] video.wcam-offline-video`);
+          if (cardVid && cardVid.parentElement) {
+            let cardImg = cardVid.parentElement.querySelector('img.wcam-live-mirror-img');
+            if (!cardImg) {
+              cardImg = document.createElement('img');
+              cardImg.className = 'wcam-live-mirror-img';
+              cardImg.alt = '';
+              cardImg.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;z-index:2;';
+              cardVid.insertAdjacentElement('afterend', cardImg);
+            }
+            cardImg.src = msg.dataUrl;
+            cardImg.style.transformOrigin = 'center center';
+            cardImg.style.transform = tf;
+            cardImg.style.display = 'block';
+          }
+        }
       }
     };
   }
@@ -1533,14 +1620,77 @@
     }
   }
 
-  async function startControlOfflineWcamPeer(slot, forceRestart = false) {
+  function getLiveOfflineWcamSlotOnTv() {
+    if (state.displayOpen && state.cameraEnabled && state.cameraMode && state.cameraMode !== 'none' &&
+        state.cameraDeviceId && String(state.cameraDeviceId).startsWith('wcam-offline:')) {
+      return String(state.cameraDeviceId).split(':')[1] || '';
+    }
+    return '';
+  }
+
+  function closeControlOfflineWcamPeer(slot) {
     const cleanSlot = String(slot || '1');
+    const oldPc = offlineControlWcamPcs.get(cleanSlot);
+    if (oldPc) {
+      try { oldPc.close(); } catch (_) {}
+      offlineControlWcamPcs.delete(cleanSlot);
+      sendControlCamSignal({
+        type: 'viewer-bye',
+        targetRole: 'publisher',
+        slot: cleanSlot,
+        viewerId: offlineControlViewerId
+      });
+    }
+    offlineControlPendingIce.delete(cleanSlot);
+    offlineControlWcamStreams.delete(cleanSlot);
+  }
+
+  function syncControlWcamPeersForLiveState() {
+    const liveSlot = getLiveOfflineWcamSlotOnTv();
+    if (!liveSlot) clearWcamMirrorImages('both');
+    const recNeedsAudio = !!window.__zcTvRecordingActive;
+    const cams = Array.isArray(state.offlineWirelessCams) ? state.offlineWirelessCams : [];
+    for (const c of cams) {
+      const s = String(c.slot);
+      const curPc = offlineControlWcamPcs.get(s);
+      if (liveSlot && s === liveSlot) {
+        // Option A: This phone is sending video DIRECTLY to Display 2 (TV).
+        // Never keep a duplicate video peer on Control Desk so the phone only encodes 1 video stream!
+        if (recNeedsAudio) {
+          if (!curPc || !curPc.__audioOnly || curPc.connectionState === 'failed' || curPc.connectionState === 'closed') {
+            startControlOfflineWcamPeer(s, true, true);
+          }
+        } else if (curPc) {
+          closeControlOfflineWcamPeer(s);
+        }
+      } else {
+        // Off-air phone: keep low-res Desk preview peer open
+        if (!curPc || curPc.__audioOnly || curPc.connectionState === 'failed' || curPc.connectionState === 'closed') {
+          startControlOfflineWcamPeer(s, true, false);
+        }
+      }
+    }
+  }
+
+  async function startControlOfflineWcamPeer(slot, forceRestart = false, audioOnly = false) {
+    const cleanSlot = String(slot || '1');
+    const liveSlot = getLiveOfflineWcamSlotOnTv();
+    // If this slot is currently LIVE directly on TV, never open a duplicate video peer on Desk
+    if (!audioOnly && liveSlot && cleanSlot === liveSlot) {
+      if (window.__zcTvRecordingActive) {
+        return startControlOfflineWcamPeer(cleanSlot, forceRestart, true);
+      }
+      closeControlOfflineWcamPeer(cleanSlot);
+      return null;
+    }
     const existingPc = offlineControlWcamPcs.get(cleanSlot);
     const existingStream = offlineControlWcamStreams.get(cleanSlot);
-    const hasLiveTrack = !!(existingStream && existingStream.getVideoTracks().some(t => t.readyState === 'live'));
+    const hasLiveTrack = audioOnly
+      ? !!(existingStream && existingStream.getAudioTracks().some(t => t.readyState === 'live'))
+      : !!(existingStream && existingStream.getVideoTracks().some(t => t.readyState === 'live'));
     const existingState = existingPc ? (existingPc.connectionState || existingPc.iceConnectionState || '') : '';
-    if (!forceRestart && existingPc && existingState !== 'failed' && existingState !== 'closed' && existingState !== 'disconnected') {
-      if (hasLiveTrack) {
+    if (!forceRestart && existingPc && !!existingPc.__audioOnly === !!audioOnly && existingState !== 'failed' && existingState !== 'closed' && existingState !== 'disconnected') {
+      if (!audioOnly && hasLiveTrack) {
         attachOfflineStreamToActiveTargets(cleanSlot, existingStream);
       }
       return existingStream || null;
@@ -1553,13 +1703,16 @@
     offlineControlPendingIce.set(cleanSlot, []);
 
     const pc = new RTCPeerConnection({ iceServers: [] });
+    pc.__audioOnly = !!audioOnly;
     offlineControlWcamPcs.set(cleanSlot, pc);
     try {
-      const tr = pc.addTransceiver('video', { direction: 'recvonly' });
-      if (tr && typeof tr.setCodecPreferences === 'function' && RTCRtpReceiver.getCapabilities) {
-        const caps = RTCRtpReceiver.getCapabilities('video');
-        if (caps && caps.codecs) {
-          tr.setCodecPreferences(rankVideoCodecs(caps.codecs));
+      if (!audioOnly) {
+        const tr = pc.addTransceiver('video', { direction: 'recvonly' });
+        if (tr && typeof tr.setCodecPreferences === 'function' && RTCRtpReceiver.getCapabilities) {
+          const caps = RTCRtpReceiver.getCapabilities('video');
+          if (caps && caps.codecs) {
+            tr.setCodecPreferences(rankVideoCodecs(caps.codecs));
+          }
         }
       }
       // Receive phone camera microphone audio (kept muted on TV speakers; routed cleanly to Live TV Service Recorder!)
@@ -1577,11 +1730,16 @@
         }
       } catch (_) {}
       let stream = offlineControlWcamStreams.get(cleanSlot);
-      if (ev.streams && ev.streams[0]) {
-        stream = ev.streams[0];
-      } else {
-        if (!stream) stream = new MediaStream();
-        if (ev.track && !stream.getTracks().some(t => t.id === ev.track.id)) {
+      if (!stream) stream = new MediaStream();
+      if (ev.track) {
+        // Replace any stale track of the same kind and merge video + audio (which arrive with separate msids
+        // to avoid WebRTC A/V-sync jitter buffer drift) into one slot MediaStream for Desk & Recorder.
+        stream.getTracks().forEach(t => {
+          if (t.kind === ev.track.kind && t.id !== ev.track.id) {
+            try { stream.removeTrack(t); } catch (_) {}
+          }
+        });
+        if (!stream.getTracks().some(t => t.id === ev.track.id)) {
           stream.addTrack(ev.track);
         }
       }
@@ -1642,14 +1800,17 @@
     pc.onconnectionstatechange = handlePeerHealthChange;
 
     try {
-      const offer = await pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: true });
-      const boostedOffer = new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 3800, 300, 1500) });
-      await pc.setLocalDescription(boostedOffer);
+      const offer = await pc.createOffer({ offerToReceiveVideo: !audioOnly, offerToReceiveAudio: true });
+      const finalOffer = audioOnly
+        ? offer
+        : new RTCSessionDescription({ type: offer.type, sdp: boostControlSdp(offer.sdp, 2600, 300, 1200) });
+      await pc.setLocalDescription(finalOffer);
       await sendControlCamSignal({
         type: 'offer',
         targetRole: 'publisher',
         slot: cleanSlot,
         viewerId: offlineControlViewerId,
+        audioOnly: !!audioOnly,
         sdp: pc.localDescription
       });
       // Offer/track watchdog: if phone didn't answer or deliver video within 6s, auto-retry cleanly
@@ -1757,24 +1918,39 @@
       if (!pc || pc.connectionState === 'closed') continue;
       try {
         const stats = await pc.getStats();
-        let w = 0, h = 0, bytes = 0;
+        let w = 0, h = 0, bytes = 0, fps = 0, dropped = 0, jbDelay = 0, jbEmitted = 0, decTime = 0, decFrames = 0, decImpl = '', rttMs = null;
         stats.forEach(r => {
           if (r.type === 'inbound-rtp' && r.kind === 'video') {
             w = r.frameWidth || w;
             h = r.frameHeight || h;
             bytes = r.bytesReceived || bytes;
+            fps = r.framesPerSecond || fps;
+            dropped = r.framesDropped || dropped;
+            jbDelay = r.jitterBufferDelay || jbDelay;
+            jbEmitted = r.jitterBufferEmittedCount || jbEmitted;
+            decTime = r.totalDecodeTime || decTime;
+            decFrames = r.framesDecoded || decFrames;
+            decImpl = r.decoderImplementation || decImpl;
+          } else if (r.type === 'candidate-pair' && r.state === 'succeeded' && typeof r.currentRoundTripTime === 'number') {
+            rttMs = Math.round(r.currentRoundTripTime * 1000);
           }
         });
-        const prev = pc.__lastRxStats || { bytes: 0, ts: now, stalledTicks: 0, lastRestartAt: 0 };
+        const prev = pc.__lastRxStats || { bytes: 0, ts: now, stalledTicks: 0, lastRestartAt: 0, jbDelay: 0, jbEmitted: 0, decTime: 0, decFrames: 0 };
         const dt = Math.max(0.5, (now - prev.ts) / 1000);
+        const kbps = bytes > prev.bytes ? Math.round(((bytes - prev.bytes) * 8) / dt / 1000) : 0;
         const mbps = bytes > prev.bytes ? (((bytes - prev.bytes) * 8) / dt / 1000000).toFixed(1) : '';
+        const dJbCount = Math.max(0, jbEmitted - (prev.jbEmitted || 0));
+        const jbMs = dJbCount > 0 ? Number((((jbDelay - (prev.jbDelay || 0)) / dJbCount) * 1000).toFixed(1)) : null;
+        const dDecFrames = Math.max(0, decFrames - (prev.decFrames || 0));
+        const decMsPerFrame = dDecFrames > 0 ? Number((((decTime - (prev.decTime || 0)) / dDecFrames) * 1000).toFixed(2)) : null;
         const st = pc.iceConnectionState || pc.connectionState || '';
         const isFlowing = bytes > prev.bytes;
         const stalledTicks = isFlowing ? 0 : ((st === 'connected' || st === 'completed' || st === 'disconnected') ? (prev.stalledTicks || 0) + 1 : 0);
-        pc.__lastRxStats = { bytes, ts: now, stalledTicks, lastRestartAt: prev.lastRestartAt || 0 };
+        pc.__lastRxStats = { bytes, ts: now, stalledTicks, lastRestartAt: prev.lastRestartAt || 0, jbDelay, jbEmitted, decTime, decFrames };
 
         if (state.cameraDisplaySectionOpen) {
-          const txt = (w && h) ? `${w}×${h}${mbps ? ` • ${mbps}M` : ''}` : 'Offline HTTPS';
+          const isDirectLive = String(slot) === getLiveOfflineWcamSlotOnTv();
+          const txt = isDirectLive ? 'LIVE ON TV (Direct)' : ((w && h) ? `${w}×${h}${mbps ? ` • ${mbps}M` : ''}` : 'Offline HTTPS');
           offlineControlWcamStats.set(slot, txt);
           const badgeEl = document.querySelector(`.camera-card[data-device-id="wcam-offline:${slot}"] .camera-type-badge`);
           if (badgeEl) badgeEl.textContent = txt;
@@ -1782,7 +1958,7 @@
 
         // Auto-heal zombie/frozen WebRTC feeds (0 bytes for 7.5s while phone is still registered)
         const stillListed = (state.offlineWirelessCams || []).some(c => String(c.slot) === String(slot));
-        if (stillListed && stalledTicks >= 3 && (now - (prev.lastRestartAt || 0)) > 10000) {
+        if (!pc.__audioOnly && stillListed && stalledTicks >= 3 && (now - (prev.lastRestartAt || 0)) > 10000) {
           pc.__lastRxStats.lastRestartAt = now;
           pc.__lastRxStats.stalledTicks = 0;
           if (offlineControlWcamPcs.get(slot) === pc) {
@@ -3532,6 +3708,7 @@
   // 6. REAL-TIME BROADCAST SYNCHRONIZER
   // =========================================================================
   function broadcastDisplayState() {
+    syncControlWcamPeersForLiveState();
     let activeSlide = null;
     if (state.activeItem && state.activeItem.slides && state.activeItem.slides[state.activeSlideIndex]) {
       const s = state.activeItem.slides[state.activeSlideIndex];
@@ -3915,12 +4092,16 @@
       // If the window is minimized or hidden, skip drawing to save 100% of CPU and GPU!
       if (!document.hidden) {
         const liveMediaVid = document.getElementById('live-media-video');
+        const liveMirrorImg = document.getElementById('live-wcam-mirror-img');
+        const prevMirrorImg = document.getElementById('preview-wcam-mirror-img');
         const prevCovered = !!(
           (previewVideoStream && previewVideoStream.style.display === 'block' && previewVideoStream.srcObject) ||
+          (prevMirrorImg && prevMirrorImg.style.display === 'block') ||
           (previewWcamIframe && previewWcamIframe.style.display === 'block' && previewWcamIframe.dataset.loadedUrl)
         );
         const liveCovered = !!(
           (liveVideoStream && liveVideoStream.style.display === 'block' && liveVideoStream.srcObject) ||
+          (liveMirrorImg && liveMirrorImg.style.display === 'block') ||
           (liveWcamIframe && liveWcamIframe.style.display === 'block' && liveWcamIframe.dataset.loadedUrl) ||
           (liveMediaVid && liveMediaVid.style.display === 'block')
         );
@@ -7082,7 +7263,15 @@
       countdownSize: countdownSize || 'compact',
       serviceTitle: serviceTitleInput ? (serviceTitleInput.value || 'Sunday Worship Service') : 'Sunday Worship Service',
       serviceOrder: mappedServiceOrder,
-      libraryVersion: remoteLibraryVersion
+      libraryVersion: remoteLibraryVersion,
+      displayOpen: !!state.displayOpen,
+      tvRecordingActive: !!window.__zcTvRecordingActive,
+      tvRecordingPaused: !!window.__zcTvRecordingPaused,
+      liveCameraZoom: wcamLiveSlot ? (offlineControlWcamZoom.get(wcamLiveSlot) || 1) : 1,
+      cameraWatermarkEnabled: !!state.cameraWatermarkEnabled,
+      fontSize: state.fontSize || 44,
+      textAlign: state.textAlign || 'center',
+      backgroundId: state.backgroundId || 'celestial-clouds'
     };
 
     if (includeLibrary) {
@@ -7343,15 +7532,73 @@
     }
   }
 
-  function projectRemoteScripture(data, pushLive = true) {
+  async function projectRemoteScripture(data, pushLive = true) {
     const versionAbbr = (data.versionAbbr || data.version || currentBibleVersion || 'KJV').toUpperCase();
     const vNum = data.verse || '1';
-    const itemTitle = `${data.book} ${data.chapter}:${vNum} (${versionAbbr})`;
-    const slideBody = `"${data.text || ''}"\n\n— ${data.book} ${data.chapter}:${vNum} (${versionAbbr})`;
+    const wantDual = !!(data.dualCompare && data.secondaryVersion && String(data.secondaryVersion).toLowerCase() !== String(data.version || currentBibleVersion || 'kjv').toLowerCase());
+    let secDb = null;
+    let secAbbr = '';
+    if (wantDual) {
+      secDb = await loadSecondaryBibleData(data.secondaryVersion);
+      secAbbr = (secDb && secDb.abbreviation) ? secDb.abbreviation : String(data.secondaryVersion).toUpperCase();
+    }
 
-    const slides = (Array.isArray(data.slides) && data.slides.length > 0)
-      ? data.slides
-      : [{ label: itemTitle, body: slideBody }];
+    const lookupSecondaryText = (bookName, chNum, verseNum) => {
+      if (!secDb || !secDb.books || !bookName) return '';
+      const secBook = secDb.books[bookName]
+        ? bookName
+        : Object.keys(secDb.books).find(k => k.toLowerCase() === String(bookName).toLowerCase());
+      const secCh = secBook && secDb.books[secBook] ? secDb.books[secBook][String(chNum)] : null;
+      return secCh ? (secCh[String(verseNum)] || '') : '';
+    };
+
+    const buildSlideForVerse = (bk, ch, vn, txt) => {
+      const pLbl = `${bk} ${ch}:${vn} (${versionAbbr})`;
+      if (wantDual) {
+        const sTxt = lookupSecondaryText(bk, ch, vn);
+        if (sTxt) {
+          const sLbl = `${bk} ${ch}:${vn} (${secAbbr})`;
+          return {
+            label: `${bk} ${ch}:${vn} (${versionAbbr} vs ${secAbbr})`,
+            body: `[${versionAbbr}] "${txt}"\n\n[${secAbbr}] "${sTxt}"`,
+            isDualComparison: true,
+            dualPrimary: { label: pLbl, text: txt },
+            dualSecondary: { label: sLbl, text: sTxt }
+          };
+        }
+      }
+      return {
+        label: pLbl,
+        body: `"${txt || ''}"\n\n— ${pLbl}`
+      };
+    };
+
+    const baseTitle = data.customTitle
+      ? String(data.customTitle)
+      : `${data.book} ${data.chapter}:${vNum} (${versionAbbr})`;
+    const itemTitle = (wantDual && secAbbr && !baseTitle.includes(secAbbr))
+      ? `${baseTitle.replace(/\([^)]+\)$/, '').trim()} (${versionAbbr} vs ${secAbbr})`
+      : baseTitle;
+
+    let slides = [];
+    if (Array.isArray(data.versesList) && data.versesList.length > 0) {
+      slides = data.versesList.map(v => buildSlideForVerse(v.book || data.book, v.chapter || data.chapter, v.verse || vNum, v.text || ''));
+    } else if (Array.isArray(data.slides) && data.slides.length > 0) {
+      slides = data.slides.map(s => {
+        if (wantDual && s.book && s.chapter && s.verse && s.rawText !== undefined) {
+          return buildSlideForVerse(s.book, s.chapter, s.verse, s.rawText);
+        }
+        if (wantDual && data.book && data.chapter) {
+          const m = String(s.label || '').match(/:(\d+)/);
+          const sv = m ? m[1] : vNum;
+          const rawBody = String(s.body || '').replace(/^"/, '').split('"\n\n—')[0];
+          return buildSlideForVerse(data.book, data.chapter, sv, rawBody);
+        }
+        return s;
+      });
+    } else {
+      slides = [buildSlideForVerse(data.book, data.chapter, vNum, data.text || '')];
+    }
 
     let targetSvcIdx = serviceOrder.findIndex(s => s.title === itemTitle);
     let scriptureItem = targetSvcIdx !== -1 && serviceOrder[targetSvcIdx].data
@@ -7362,6 +7609,9 @@
           type: 'scripture',
           slides
         };
+    if (targetSvcIdx !== -1) {
+      scriptureItem.slides = slides;
+    }
 
     if (targetSvcIdx === -1) {
       addToServiceOrder('scripture', itemTitle, scriptureItem);
@@ -7548,6 +7798,65 @@
         renderSidebarCameraList();
         if (state.cameraDisplaySectionOpen) renderCameraDisplaySection();
         syncRemoteStatus();
+      } else if (action === 'toggle-tv-output') {
+        toggleTvOutput();
+      } else if (action === 'tv-rec-control' && data && data.cmd) {
+        const btnMap = {
+          start: document.getElementById('btn-tv-rec-start'),
+          pause: document.getElementById('btn-tv-rec-pause'),
+          stop: document.getElementById('btn-tv-rec-stop')
+        };
+        const targetBtn = btnMap[data.cmd];
+        if (targetBtn && !targetBtn.disabled) {
+          targetBtn.click();
+          setTimeout(() => syncRemoteStatus(), 300);
+        }
+      } else if (action === 'camera-zoom' && data && typeof data.zoom === 'number') {
+        const liveSlot = getLiveOfflineWcamSlotOnTv() || ((state.offlineWirelessCams && state.offlineWirelessCams[0]) ? String(state.offlineWirelessCams[0].slot) : '1');
+        applyOfflineZoomToSlotTargets(liveSlot, data.zoom);
+        syncRemoteStatus();
+        showToast(`🔍 Camera ${liveSlot} Zoom: ${Number(data.zoom).toFixed(1)}×`);
+      } else if (action === 'toggle-watermark') {
+        state.cameraWatermarkEnabled = !state.cameraWatermarkEnabled;
+        const wmChk = document.getElementById('cam-wm-enabled');
+        if (wmChk) wmChk.checked = state.cameraWatermarkEnabled;
+        broadcastDisplayState();
+        syncRemoteStatus();
+        triggerAutoSave();
+        showToast(`🏷️ Church Watermark: ${state.cameraWatermarkEnabled ? 'ON' : 'OFF'}`);
+      } else if (action === 'font-size-step' && data && typeof data.delta === 'number') {
+        const nextSize = Math.max(20, Math.min(96, (parseInt(state.fontSize, 10) || 44) + data.delta));
+        state.fontSize = nextSize;
+        if (toolbarFontSize) toolbarFontSize.value = nextSize;
+        if (badgeFontSize) badgeFontSize.textContent = `${nextSize}px`;
+        broadcastDisplayState();
+        syncRemoteStatus();
+        triggerAutoSave();
+      } else if (action === 'set-text-align' && data && data.align) {
+        if (['left', 'center', 'right'].includes(data.align)) {
+          state.textAlign = data.align;
+          broadcastDisplayState();
+          syncRemoteStatus();
+          triggerAutoSave();
+        }
+      } else if (action === 'set-background' && data && data.backgroundId) {
+        state.backgroundType = 'procedural';
+        state.backgroundId = String(data.backgroundId);
+        state.customBgUrl = '';
+        broadcastDisplayState();
+        syncRemoteStatus();
+        triggerAutoSave();
+        showToast(`🎨 TV Background changed from Mobile`);
+      } else if (action === 'send-director-cue' && data && data.text) {
+        state.meetCueText = String(data.text).trim();
+        state.meetCueTime = Date.now();
+        syncRemoteStatus();
+        showToast(`🎬 Director Cue sent: ${state.meetCueText}`);
+      } else if (action === 'clear-director-cue') {
+        state.meetCueText = '';
+        state.meetCueTime = 0;
+        syncRemoteStatus();
+        showToast('🎬 Director Cue Cleared');
       }
     });
   }
@@ -9261,6 +9570,9 @@
         }
 
         isRecording = true;
+        window.__zcTvRecordingActive = true;
+        window.__zcTvRecordingPaused = false;
+        syncControlWcamPeersForLiveState();
         isPaused = false;
         elapsedMs = 0;
         lastTickTs = Date.now();
@@ -9276,12 +9588,17 @@
         }, 500);
 
         syncRecUI();
+        syncRemoteStatus();
         showToast(`⏺ Recording Live TV Output (${is1080 ? '1080p' : '720p'}${audioSummary || (audioIncluded ? ' + Audio' : '')})`);
       } catch (err) {
         cleanupStreams();
         isRecording = false;
+        window.__zcTvRecordingActive = false;
+        window.__zcTvRecordingPaused = false;
+        syncControlWcamPeersForLiveState();
         isPaused = false;
         syncRecUI();
+        syncRemoteStatus();
         showToast(`⚠️ Recording failed: ${err && err.message ? err.message : err}`);
       } finally {
         if (btnStart) btnStart.disabled = false;
@@ -9291,6 +9608,9 @@
     async function stopRecording() {
       if (!isRecording && !recorder) return;
       isRecording = false;
+      window.__zcTvRecordingActive = false;
+      window.__zcTvRecordingPaused = false;
+      syncControlWcamPeersForLiveState();
       isPaused = false;
       const activeRec = recorder;
       recorder = null;
@@ -9317,6 +9637,7 @@
           : 'Streams directly to disk — safe for 3+ hour services';
       }
       syncRecUI();
+      syncRemoteStatus();
       await refreshRecentRecordings();
       if (saved && saved.ok && saved.fileName) {
         showToast(`✅ Service Recording Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
@@ -9343,7 +9664,9 @@
             isPaused = false;
             lastTickTs = Date.now();
           }
+          window.__zcTvRecordingPaused = isPaused;
           syncRecUI();
+          syncRemoteStatus();
         } catch (_) {}
       });
     }

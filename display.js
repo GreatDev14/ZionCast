@@ -658,6 +658,59 @@
     if (relayChannel) relayChannel.postMessage({ type: 'relay-close', relayId: rid });
   }
 
+  // Lightweight 4 fps 320x180 JPEG preview mirror back to Control Desk (0% WebRTC re-encoding!)
+  let wcamMirrorCanvas = null;
+  let wcamMirrorCtx = null;
+  let wcamMirrorWasActive = false;
+  setInterval(() => {
+    if (!relayChannel) return;
+    const isDirectLive = !!(
+      state.cameraEnabled &&
+      state.cameraMode &&
+      state.cameraMode !== 'none' &&
+      state.cameraDeviceId &&
+      String(state.cameraDeviceId).startsWith('wcam-offline:')
+    );
+    if (!isDirectLive) {
+      if (wcamMirrorWasActive) {
+        wcamMirrorWasActive = false;
+        try { relayChannel.postMessage({ type: 'wcam-live-preview-clear' }); } catch (_) {}
+      }
+      return;
+    }
+    const vid = getActiveCameraVideoEl();
+    if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+    try {
+      if (!wcamMirrorCanvas) {
+        wcamMirrorCanvas = document.createElement('canvas');
+        wcamMirrorCanvas.width = 320;
+        wcamMirrorCanvas.height = 180;
+        wcamMirrorCtx = wcamMirrorCanvas.getContext('2d');
+      }
+      if (!wcamMirrorCtx) return;
+      const vw = vid.videoWidth;
+      const vh = vid.videoHeight;
+      const targetAspect = 320 / 180;
+      const srcAspect = vw / vh;
+      let sx = 0, sy = 0, sw = vw, sh = vh;
+      if (srcAspect > targetAspect) {
+        sw = Math.round(vh * targetAspect);
+        sx = Math.round((vw - sw) / 2);
+      } else if (srcAspect < targetAspect) {
+        sh = Math.round(vw / targetAspect);
+        sy = Math.round((vh - sh) / 2);
+      }
+      wcamMirrorCtx.drawImage(vid, sx, sy, sw, sh, 0, 0, 320, 180);
+      const dataUrl = wcamMirrorCanvas.toDataURL('image/jpeg', 0.55);
+      wcamMirrorWasActive = true;
+      relayChannel.postMessage({
+        type: 'wcam-live-preview-frame',
+        deviceId: String(state.cameraDeviceId),
+        dataUrl
+      });
+    } catch (_) {}
+  }, 250);
+
   function requestRelayStreamFromControl(deviceId, timeoutMs = 2000) {
     if (!relayChannel || !deviceId) return Promise.resolve(null);
     return new Promise((resolve) => {
@@ -1085,35 +1138,13 @@
         return;
       }
       if (state.prewarmCamDeviceId && String(state.prewarmCamDeviceId).startsWith('wcam-offline:')) {
+        // Option A: Do NOT pre-warm a loopback WebRTC relay for wireless phone cameras (eliminates laptop GPU re-encoding!)
         clearVdoNinjaCamFeed('');
-        const targetPrewarmId = String(state.prewarmCamDeviceId);
-        fadeOutAllCameraVideoLayers(async () => {
+        fadeOutAllCameraVideoLayers(() => {
+          stopOfflineWirelessCamFeed();
+          if (activeRelayId) { closeRelayById(activeRelayId); activeRelayId = ''; activeRelayDeviceId = ''; }
           if (activeCameraStream) { activeCameraStream.getTracks().forEach(t => t.stop()); activeCameraStream = null; }
           activeCameraDeviceId = null;
-          // Pre-warm via localhost Control Desk relay (ZERO duplicate iPhone encoding / Wi-Fi bandwidth!)
-          if (activeRelayId && activeRelayDeviceId === targetPrewarmId) return;
-          const warmRelay = await requestRelayStreamFromControl(targetPrewarmId);
-          if (state.cameraEnabled && state.cameraMode !== 'none') {
-            if (warmRelay && warmRelay.relayId) closeRelayById(warmRelay.relayId);
-            return;
-          }
-          if (warmRelay && warmRelay.stream) {
-            if (activeRelayId && activeRelayId !== warmRelay.relayId) closeRelayById(activeRelayId);
-            stopOfflineWirelessCamFeed();
-            activeRelayId = warmRelay.relayId;
-            activeRelayDeviceId = targetPrewarmId;
-            activeCameraDeviceId = targetPrewarmId;
-            const preEl = getActiveCameraVideoEl();
-            if (preEl) {
-              preEl.srcObject = warmRelay.stream;
-              preEl.play().catch(() => {});
-              preEl.classList.remove('camera-active');
-              preEl.style.display = 'block';
-              preEl.style.opacity = '0';
-              preEl.style.zIndex = '2';
-              preEl.style.pointerEvents = 'none';
-            }
-          }
         });
         return;
       }
@@ -1160,8 +1191,17 @@
     cameraOpeningKey = requestKey;
 
     try {
-      // 1. Try instant <20ms BroadcastChannel localhost relay from Control Desk first!
-      //    (Zero duplicate iPhone encoding, zero Windows DirectShow lock errors!)
+      // 1. Wireless phone cameras (wcam-offline:*): connect DIRECTLY from Phone -> TV window!
+      //    Zero laptop WebRTC re-encoding (eliminates GPU/MediaFoundation collapse on 4GB laptops!).
+      if (isOfflineCam) {
+        if (activeRelayId) { closeRelayById(activeRelayId); activeRelayId = ''; activeRelayDeviceId = ''; }
+        const slot = String(deviceId).replace('wcam-offline:', '');
+        activeCameraDeviceId = requestKey;
+        setupOfflineWirelessCamFeed(slot, mode, false);
+        return;
+      }
+
+      // 2. Hardware USB/Capture cameras: try localhost relay from Control Desk to avoid Windows DirectShow lock errors
       const relayed = await requestRelayStreamFromControl(deviceId || '');
       if (mySeq !== cameraSetupSeq || !state.cameraEnabled || state.cameraMode === 'none') {
         if (relayed && relayed.relayId) closeRelayById(relayed.relayId);
@@ -1180,14 +1220,6 @@
           stopOfflineWcam: true,
           clearVdo: true
         });
-        return;
-      }
-
-      // 2. Fallback: Direct Offline /cam WebRTC peer
-      if (isOfflineCam) {
-        const slot = String(deviceId).replace('wcam-offline:', '');
-        activeCameraDeviceId = requestKey;
-        setupOfflineWirelessCamFeed(slot, mode, false);
         return;
       }
 

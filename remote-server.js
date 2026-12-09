@@ -646,7 +646,7 @@ class RemoteServer {
         res.end();
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(this.getOfflineCamHtml());
       return;
     }
@@ -910,14 +910,14 @@ class RemoteServer {
 
     // 4. Stage Display / Confidence Monitor (Preacher & Choir Screen)
     if (url.pathname === '/stage' || url.pathname === '/confidence') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(this.getStageHtml());
       return;
     }
 
     // 5. OBS Studio / ATEM Transparent Lower-Thirds Broadcast Overlay
     if (url.pathname === '/lower-thirds' || url.pathname === '/obs' || url.pathname === '/overlay') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(this.getLowerThirdsHtml());
       return;
     }
@@ -1019,14 +1019,14 @@ class RemoteServer {
       const mute = url.searchParams.get('mute') || '0';
       const loop = url.searchParams.get('loop') || '0';
       const vq = url.searchParams.get('vq') || 'hd720';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(this.getEmbedHtml(vid, autoplay, mute, vq, loop));
       return;
     }
 
     // 7. Default: Serve Mobile Remote Web App
     if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/remote') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(this.getRemoteHtml());
       return;
     }
@@ -1960,10 +1960,44 @@ class RemoteServer {
           <button class="ver-pill-btn" data-ver="gnt">GNT</button>
         </div>
 
-        <!-- Quick Reference Search -->
+        <!-- Dual-Translation Side-by-Side Comparison Bar -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25);">
+          <button id="btn-bible-dual-toggle" class="btn-sm-action" style="padding: 5px 10px; font-size: 0.74rem;">⚖️ Dual Compare: OFF</button>
+          <div style="display: flex; align-items: center; gap: 5px;">
+            <span style="font-size: 0.7rem; color: #94a3b8; font-weight: 700;">vs</span>
+            <select id="sel-bible-sec-ver" class="r-select" style="padding: 4px 8px; font-size: 0.74rem; width: auto; min-width: 72px;">
+              <option value="rsv" selected>RSV</option>
+              <option value="kjv">KJV</option>
+              <option value="gnt">GNT</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Quick Reference & Smart Keyword / Phrase Search -->
         <div style="display: flex; gap: 6px;">
-          <input type="text" id="bible-search-input" class="r-input" placeholder="e.g. John 3:16 or Psalm 23:1-6">
+          <input type="text" id="bible-search-input" class="r-input" placeholder="John 3:16, Psalm 23:1-6, or keyword (healing, faith...)">
           <button id="btn-bible-search" class="btn-svc-live" style="padding: 0 16px; font-size: 0.82rem;">Find</button>
+        </div>
+
+        <!-- Testament Filter & Smart Topic Chips -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;">
+          <div style="display: flex; gap: 4px;">
+            <button class="btn-icon-sm bible-testament-btn active" data-testament="all" style="padding: 4px 8px; font-size: 0.7rem;">All</button>
+            <button class="btn-icon-sm bible-testament-btn" data-testament="ot" style="padding: 4px 8px; font-size: 0.7rem;">OT</button>
+            <button class="btn-icon-sm bible-testament-btn" data-testament="nt" style="padding: 4px 8px; font-size: 0.7rem;">NT</button>
+          </div>
+          <span style="font-size: 0.68rem; color: #94a3b8;">Smart Topic Search:</span>
+        </div>
+
+        <div class="chip-row">
+          <button class="ref-chip bible-topic-chip" data-topic="faith">✨ Faith</button>
+          <button class="ref-chip bible-topic-chip" data-topic="healing">💚 Healing</button>
+          <button class="ref-chip bible-topic-chip" data-topic="love">❤️ Love</button>
+          <button class="ref-chip bible-topic-chip" data-topic="peace">🕊️ Peace</button>
+          <button class="ref-chip bible-topic-chip" data-topic="strength">💪 Strength</button>
+          <button class="ref-chip bible-topic-chip" data-topic="prayer">🙏 Prayer</button>
+          <button class="ref-chip bible-topic-chip" data-topic="grace">🌟 Grace</button>
+          <button class="ref-chip bible-topic-chip" data-topic="forgiveness">🤝 Forgiveness</button>
         </div>
 
         <div class="chip-row">
@@ -2091,6 +2125,96 @@ class RemoteServer {
           <button id="btn-clear-alert" class="btn-sm-action">Clear</button>
         </div>
       </div>
+
+      <!-- TV Output & Live Service Recording -->
+      <div class="r-card" style="display: flex; flex-direction: column; gap: 9px;">
+        <div class="r-card-header" style="margin-bottom: 0;">
+          <span class="r-card-title">📺 TV Output &amp; Recording</span>
+          <span id="remote-rec-badge" class="slide-counter-pill">IDLE</span>
+        </div>
+        <button id="btn-remote-toggle-tv" class="btn-sm-action" style="padding: 10px; width: 100%; text-align: center;">📺 Launch / Close TV Output</button>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px;">
+          <button id="btn-remote-rec-start" class="btn-sm-action red-live" style="padding: 9px;">⏺ Record</button>
+          <button id="btn-remote-rec-pause" class="btn-sm-action" style="padding: 9px;">⏸ Pause</button>
+          <button id="btn-remote-rec-stop" class="btn-sm-action" style="padding: 9px;">⏹ Stop</button>
+        </div>
+      </div>
+
+      <!-- Live Camera Switcher -->
+      <div class="r-card" style="display: flex; flex-direction: column; gap: 9px;">
+        <div class="r-card-header" style="margin-bottom: 0;">
+          <span class="r-card-title">📹 Live Camera Switcher</span>
+          <span id="remote-cam-counter" class="slide-counter-pill">0 Cams</span>
+        </div>
+        <div id="remote-cam-status-text" style="font-size: 0.74rem; color: #94a3b8;">No camera live on TV</div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px;">
+          <button id="btn-remote-cam-preacher" class="btn-sm-action" style="padding: 8px;">🎤 Preacher</button>
+          <button id="btn-remote-cam-worship" class="btn-sm-action" style="padding: 8px;">🎵 Worship BG</button>
+          <button id="btn-remote-cam-off" class="btn-sm-action" style="padding: 8px;">⏹ Cam Off</button>
+        </div>
+        <div id="remote-cam-quick-row" class="chip-row"></div>
+        <div id="remote-cam-list-container" style="display: flex; flex-direction: column; gap: 6px;"></div>
+      </div>
+
+      <!-- Live Camera Zoom & Church Watermark -->
+      <div class="r-card" style="display: flex; flex-direction: column; gap: 9px;">
+        <div class="r-card-header" style="margin-bottom: 0;">
+          <span class="r-card-title">🔍 Camera Zoom &amp; Watermark</span>
+          <span id="remote-zoom-badge" class="slide-counter-pill">1.0×</span>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;">
+          <button class="btn-icon-sm remote-zoom-btn" data-zoom="1">1×</button>
+          <button class="btn-icon-sm remote-zoom-btn" data-zoom="1.5">1.5×</button>
+          <button class="btn-icon-sm remote-zoom-btn" data-zoom="2">2×</button>
+          <button class="btn-icon-sm remote-zoom-btn" data-zoom="3">3×</button>
+        </div>
+        <button id="btn-remote-toggle-watermark" class="btn-sm-action" style="padding: 9px; width: 100%; text-align: center;">🏷️ Church Watermark: ON</button>
+      </div>
+
+      <!-- TV Typography & Motion Background -->
+      <div class="r-card" style="display: flex; flex-direction: column; gap: 9px;">
+        <div class="r-card-header" style="margin-bottom: 0;">
+          <span class="r-card-title">🎨 TV Text &amp; Background</span>
+          <span id="remote-font-badge" class="slide-counter-pill">44px</span>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr 1fr; gap: 6px;">
+          <button id="btn-remote-font-dec" class="btn-sm-action" style="padding: 9px;">A−</button>
+          <button id="btn-remote-font-inc" class="btn-sm-action" style="padding: 9px;">A+</button>
+          <button class="btn-sm-action remote-align-btn" data-align="left" style="padding: 9px;">⬅</button>
+          <button class="btn-sm-action remote-align-btn" data-align="center" style="padding: 9px;">↔</button>
+          <button class="btn-sm-action remote-align-btn" data-align="right" style="padding: 9px;">➡</button>
+        </div>
+        <div class="chip-row">
+          <button class="ref-chip remote-bg-chip" data-bg="celestial-clouds">Celestial</button>
+          <button class="ref-chip remote-bg-chip" data-bg="golden-sanctuary">Golden</button>
+          <button class="ref-chip remote-bg-chip" data-bg="deep-gradient-pulse">Deep Pulse</button>
+          <button class="ref-chip remote-bg-chip" data-bg="midnight-praise">Midnight</button>
+          <button class="ref-chip remote-bg-chip" data-bg="sacred-light-rays">Sacred Rays</button>
+          <button class="ref-chip remote-bg-chip" data-bg="living-waters">Living Waters</button>
+          <button class="ref-chip remote-bg-chip" data-bg="holy-fire">Holy Fire</button>
+          <button class="ref-chip remote-bg-chip" data-bg="royal-crown-velvet">Royal Velvet</button>
+        </div>
+      </div>
+
+      <!-- Director Cues to Camera Crew -->
+      <div class="r-card" style="display: flex; flex-direction: column; gap: 9px;">
+        <div class="r-card-header" style="margin-bottom: 0;">
+          <span class="r-card-title" style="color: #38bdf8;">🎬 Director Cue to Camera Crew</span>
+        </div>
+        <div style="font-size: 0.72rem; color: #94a3b8;">Flashes live on connected phone camera screens (invisible on TV).</div>
+        <div class="chip-row">
+          <button class="ref-chip crew-cue-chip" data-cue="ZOOM IN on Preacher">Zoom In</button>
+          <button class="ref-chip crew-cue-chip" data-cue="WIDE SHOT of Stage">Wide Shot</button>
+          <button class="ref-chip crew-cue-chip" data-cue="FOLLOW Preacher">Follow Preacher</button>
+          <button class="ref-chip crew-cue-chip" data-cue="HOLD STEADY — You are LIVE">Hold Steady</button>
+          <button class="ref-chip crew-cue-chip" data-cue="CHECK FOCUS / Exposure">Check Focus</button>
+        </div>
+        <div style="display: flex; gap: 6px;">
+          <input type="text" id="crew-cue-input" class="r-input" placeholder="Custom cue to camera operator...">
+          <button id="btn-send-crew-cue" class="btn-sm-action gold">Send</button>
+          <button id="btn-clear-crew-cue" class="btn-sm-action">Clear</button>
+        </div>
+      </div>
     </section>
 
   </main>
@@ -2134,6 +2258,9 @@ class RemoteServer {
       // Bible State
       var NL = String.fromCharCode(10);
       var activeBibleVer = 'kjv';
+      var activeDualCompare = false;
+      var activeSecondaryBibleVer = 'rsv';
+      var activeBibleTestament = 'all';
       var bibleBooksCache = {};
       var currentPassagePayload = null;
 
@@ -2578,31 +2705,38 @@ class RemoteServer {
           verse: verseLabel,
           version: activeBibleVer,
           versionAbbr: verAbbr,
+          dualCompare: activeDualCompare,
+          secondaryVersion: activeSecondaryBibleVer,
           text: versesToShow[0] ? versesToShow[0].text : '',
           slides: slides
         };
 
-        bibleResRef.textContent = book + ' ' + ch + ':' + verseLabel + ' (' + verAbbr + ')';
+        bibleResRef.textContent = book + ' ' + ch + ':' + verseLabel + ' (' + verAbbr + (activeDualCompare ? (' vs ' + activeSecondaryBibleVer.toUpperCase()) : '') + ')';
         renderVerseCardsList(book, ch, verAbbr, versesToShow);
       }
 
       function renderVerseCardsList(book, ch, verAbbr, versesArr) {
         bibleVersesContainer.innerHTML = '';
         versesArr.forEach(function(v) {
+          var vBook = v.book || book || 'Bible';
+          var vCh = v.chapter || ch || '1';
+          var vNum = v.verse || '1';
           var vCard = document.createElement('div');
           vCard.className = 'verse-card';
           var singlePayload = {
-            book: book,
-            chapter: ch,
-            verse: v.verse,
+            book: vBook,
+            chapter: vCh,
+            verse: vNum,
             version: activeBibleVer,
             versionAbbr: verAbbr,
+            dualCompare: activeDualCompare,
+            secondaryVersion: activeSecondaryBibleVer,
             text: v.text
           };
 
           var top = document.createElement('div');
           top.className = 'verse-card-top';
-          top.innerHTML = '<span class="verse-ref-tag">' + escapeHtml(book + ' ' + ch + ':' + v.verse) + '</span>';
+          top.innerHTML = '<span class="verse-ref-tag">' + escapeHtml(vBook + ' ' + vCh + ':' + vNum) + (activeDualCompare ? (' <span style="color:#38bdf8;font-size:0.68rem;">(' + escapeHtml(verAbbr) + '/' + escapeHtml(activeSecondaryBibleVer.toUpperCase()) + ')</span>') : '') + '</span>';
 
           var actWrap = document.createElement('div');
           actWrap.style.cssText = 'display:flex; gap:5px;';
@@ -2611,16 +2745,20 @@ class RemoteServer {
           bSvc.className = 'btn-sm-action gold';
           bSvc.textContent = '+ Service';
           bSvc.addEventListener('click', function() {
+            singlePayload.dualCompare = activeDualCompare;
+            singlePayload.secondaryVersion = activeSecondaryBibleVer;
             sendAction('add-scripture-service', singlePayload);
-            showToast('➕ Added ' + book + ' ' + ch + ':' + v.verse + ' to Service');
+            showToast('➕ Added ' + vBook + ' ' + vCh + ':' + vNum + ' to Service');
           });
 
           var bLive = document.createElement('button');
           bLive.className = 'btn-sm-action red-live';
           bLive.textContent = '⚡ Live';
           bLive.addEventListener('click', function() {
+            singlePayload.dualCompare = activeDualCompare;
+            singlePayload.secondaryVersion = activeSecondaryBibleVer;
             sendAction('project-scripture', singlePayload);
-            showToast('📖 Live on TV: ' + book + ' ' + ch + ':' + v.verse);
+            showToast('📖 Live on TV: ' + vBook + ' ' + vCh + ':' + vNum + (activeDualCompare ? ' (Dual)' : ''));
           });
 
           actWrap.appendChild(bSvc);
@@ -2637,46 +2775,153 @@ class RemoteServer {
         });
       }
 
+      function runSmartBibleSearch(keyword) {
+        var q = String(keyword || '').trim();
+        if (q.length < 2) return;
+        fetch('/api/bible/search?q=' + encodeURIComponent(q) + '&v=' + encodeURIComponent(activeBibleVer) + '&testament=' + encodeURIComponent(activeBibleTestament) + '&limit=30')
+          .then(function(r) { return r.json(); })
+          .then(function(res) {
+            if (!res || !res.success || !Array.isArray(res.results) || res.results.length === 0) {
+              showToast('No matching verses found for "' + q + '"');
+              return;
+            }
+            var verAbbr = res.versionAbbr || activeBibleVer.toUpperCase();
+            var versesArr = res.results.map(function(r) {
+              return { book: r.book, chapter: r.chapter, verse: r.verse, text: r.text };
+            });
+            var first = versesArr[0];
+            currentPassagePayload = {
+              book: first.book,
+              chapter: first.chapter,
+              verse: first.verse,
+              version: activeBibleVer,
+              versionAbbr: verAbbr,
+              dualCompare: activeDualCompare,
+              secondaryVersion: activeSecondaryBibleVer,
+              customTitle: 'Search: "' + q + '" (' + verAbbr + ')',
+              text: first.text,
+              versesList: versesArr,
+              slides: versesArr.map(function(v) {
+                var lbl = v.book + ' ' + v.chapter + ':' + v.verse + ' (' + verAbbr + ')';
+                return { label: lbl, body: '"' + v.text + '"' + NL + NL + '— ' + lbl, book: v.book, chapter: v.chapter, verse: v.verse, rawText: v.text };
+              })
+            };
+            bibleResRef.textContent = '✨ "' + q + '" — ' + res.totalFound + ' matches (' + verAbbr + ')';
+            renderVerseCardsList(first.book, first.chapter, verAbbr, versesArr);
+          })
+          .catch(function() {
+            showToast('Search error');
+          });
+      }
+
       function runBibleQuery(rawQuery) {
         var q = (rawQuery || bibleSearchInput.value || '').trim();
         if (!q) return;
+        // If user filtered to OT/NT or typed a pure keyword (no chapter:verse digits), use Smart Search API directly!
+        var hasRefDigits = /\d/.test(q);
+        if (!hasRefDigits || activeBibleTestament !== 'all') {
+          if (!hasRefDigits) {
+            runSmartBibleSearch(q);
+            return;
+          }
+        }
         fetch('/api/bible/lookup?q=' + encodeURIComponent(q) + '&v=' + encodeURIComponent(activeBibleVer))
           .then(function(r) { return r.json(); })
           .then(function(res) {
             if (!res || !res.success) {
-              showToast(res && res.error ? res.error : 'Scripture not found');
+              runSmartBibleSearch(q);
               return;
             }
             var verAbbr = res.versionAbbr || activeBibleVer.toUpperCase();
             var versesArr = Array.isArray(res.verses) && res.verses.length > 0
               ? res.verses
-              : [{ verse: res.verse, text: res.text }];
+              : [{ book: res.book, chapter: res.chapter, verse: res.verse, text: res.text }];
+            var first = versesArr[0] || {};
+            var resBook = res.book || first.book || 'Bible';
+            var resCh = res.chapter || first.chapter || '1';
+            var resVerse = res.verse || first.verse || '1';
 
             currentPassagePayload = {
-              book: res.book,
-              chapter: res.chapter,
-              verse: res.verse,
+              book: resBook,
+              chapter: resCh,
+              verse: resVerse,
               version: res.version || activeBibleVer,
               versionAbbr: verAbbr,
-              text: res.text,
+              dualCompare: activeDualCompare,
+              secondaryVersion: activeSecondaryBibleVer,
+              customTitle: res.isSearch ? res.reference : '',
+              text: res.text || first.text || '',
+              versesList: versesArr.map(function(v) {
+                return { book: v.book || resBook, chapter: v.chapter || resCh, verse: v.verse || resVerse, text: v.text || '' };
+              }),
               slides: res.slides || versesArr.map(function(v) {
-                var lbl = res.book + ' ' + res.chapter + ':' + v.verse + ' (' + verAbbr + ')';
-                return { label: lbl, body: '"' + v.text + '"' + NL + NL + '— ' + lbl };
+                var vb = v.book || resBook;
+                var vc = v.chapter || resCh;
+                var lbl = vb + ' ' + vc + ':' + v.verse + ' (' + verAbbr + ')';
+                return { label: lbl, body: '"' + v.text + '"' + NL + NL + '— ' + lbl, book: vb, chapter: vc, verse: v.verse, rawText: v.text };
               })
             };
 
-            bibleResRef.textContent = res.reference || (res.book + ' ' + res.chapter + ':' + res.verse + ' (' + verAbbr + ')');
-            renderVerseCardsList(res.book, res.chapter, verAbbr, versesArr);
+            bibleResRef.textContent = (res.reference || (resBook + ' ' + resCh + ':' + resVerse + ' (' + verAbbr + ')')) + (activeDualCompare ? (' • vs ' + activeSecondaryBibleVer.toUpperCase()) : '');
+            renderVerseCardsList(resBook, resCh, verAbbr, versesArr);
 
             // Sync dropdowns silently if loaded
-            if (bibleBooksCache[activeBibleVer]) {
-              selBook.value = res.book;
+            if (!res.isSearch && bibleBooksCache[activeBibleVer]) {
+              selBook.value = resBook;
             }
           })
           .catch(function() {
             showToast('Lookup error');
           });
       }
+
+      // Wire Dual-Compare Toggle, Secondary Version, Testament Filter & Topic Chips
+      var btnBibleDualToggle = document.getElementById('btn-bible-dual-toggle');
+      var selBibleSecVer = document.getElementById('sel-bible-sec-ver');
+      function updateDualCompareBtnUI() {
+        if (!btnBibleDualToggle) return;
+        btnBibleDualToggle.textContent = activeDualCompare ? '⚖️ Dual Compare: ON' : '⚖️ Dual Compare: OFF';
+        btnBibleDualToggle.style.background = activeDualCompare ? 'rgba(56, 189, 248, 0.25)' : '';
+        btnBibleDualToggle.style.borderColor = activeDualCompare ? '#38bdf8' : '';
+        btnBibleDualToggle.style.color = activeDualCompare ? '#7dd3fc' : '';
+      }
+      if (btnBibleDualToggle) {
+        btnBibleDualToggle.addEventListener('click', function() {
+          activeDualCompare = !activeDualCompare;
+          if (activeDualCompare && activeSecondaryBibleVer === activeBibleVer) {
+            activeSecondaryBibleVer = activeBibleVer === 'kjv' ? 'rsv' : 'kjv';
+            if (selBibleSecVer) selBibleSecVer.value = activeSecondaryBibleVer;
+          }
+          updateDualCompareBtnUI();
+          if (currentPassagePayload) {
+            currentPassagePayload.dualCompare = activeDualCompare;
+            currentPassagePayload.secondaryVersion = activeSecondaryBibleVer;
+          }
+          showToast(activeDualCompare ? ('⚖️ Dual Compare ON (' + activeBibleVer.toUpperCase() + ' vs ' + activeSecondaryBibleVer.toUpperCase() + ')') : 'Dual Compare OFF');
+        });
+      }
+      if (selBibleSecVer) {
+        selBibleSecVer.addEventListener('change', function() {
+          activeSecondaryBibleVer = selBibleSecVer.value || 'rsv';
+          if (currentPassagePayload) currentPassagePayload.secondaryVersion = activeSecondaryBibleVer;
+          if (activeDualCompare) showToast('⚖️ Compare vs ' + activeSecondaryBibleVer.toUpperCase());
+        });
+      }
+      document.querySelectorAll('.bible-testament-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          activeBibleTestament = btn.getAttribute('data-testament') || 'all';
+          document.querySelectorAll('.bible-testament-btn').forEach(function(b) { b.classList.toggle('active', b === btn); });
+          var curQ = (bibleSearchInput.value || '').trim();
+          if (curQ && !/\d/.test(curQ)) runSmartBibleSearch(curQ);
+        });
+      });
+      document.querySelectorAll('.bible-topic-chip[data-topic]').forEach(function(chip) {
+        chip.addEventListener('click', function() {
+          var topic = chip.getAttribute('data-topic');
+          bibleSearchInput.value = topic;
+          runSmartBibleSearch(topic);
+        });
+      });
 
       // Wire Bible UI Events
       document.querySelectorAll('.ver-pill-btn').forEach(function(btn) {
@@ -2799,6 +3044,111 @@ class RemoteServer {
       document.getElementById('btn-clear-alert').addEventListener('click', function() {
         sendAction('clear-alert');
         showToast('Alert Banner Cleared');
+      });
+
+      // TV Output & Live Recording Controls
+      var btnRemoteToggleTv = document.getElementById('btn-remote-toggle-tv');
+      if (btnRemoteToggleTv) {
+        btnRemoteToggleTv.addEventListener('click', function() {
+          sendAction('toggle-tv-output');
+          showToast('📺 Toggling TV Output Window...');
+        });
+      }
+      var btnRemoteRecStart = document.getElementById('btn-remote-rec-start');
+      if (btnRemoteRecStart) {
+        btnRemoteRecStart.addEventListener('click', function() {
+          sendAction('tv-rec-control', { cmd: 'start' });
+          showToast('⏺ Starting Live TV Recording');
+        });
+      }
+      var btnRemoteRecPause = document.getElementById('btn-remote-rec-pause');
+      if (btnRemoteRecPause) {
+        btnRemoteRecPause.addEventListener('click', function() {
+          sendAction('tv-rec-control', { cmd: 'pause' });
+          showToast('⏸ Toggling Recording Pause');
+        });
+      }
+      var btnRemoteRecStop = document.getElementById('btn-remote-rec-stop');
+      if (btnRemoteRecStop) {
+        btnRemoteRecStop.addEventListener('click', function() {
+          sendAction('tv-rec-control', { cmd: 'stop' });
+          showToast('⏹ Stopping & Saving Recording');
+        });
+      }
+
+      // Live Camera Zoom & Watermark
+      document.querySelectorAll('.remote-zoom-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var z = parseFloat(btn.getAttribute('data-zoom') || '1') || 1;
+          sendAction('camera-zoom', { zoom: z });
+          showToast('🔍 Camera Zoom: ' + z.toFixed(1) + '×');
+        });
+      });
+      var btnRemoteWatermark = document.getElementById('btn-remote-toggle-watermark');
+      if (btnRemoteWatermark) {
+        btnRemoteWatermark.addEventListener('click', function() {
+          sendAction('toggle-watermark');
+          showToast('🏷️ Toggled Church Watermark');
+        });
+      }
+
+      // TV Typography & Motion Background Controls
+      var btnFontDec = document.getElementById('btn-remote-font-dec');
+      var btnFontInc = document.getElementById('btn-remote-font-inc');
+      if (btnFontDec) {
+        btnFontDec.addEventListener('click', function() {
+          sendAction('font-size-step', { delta: -4 });
+        });
+      }
+      if (btnFontInc) {
+        btnFontInc.addEventListener('click', function() {
+          sendAction('font-size-step', { delta: 4 });
+        });
+      }
+      document.querySelectorAll('.remote-align-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var al = btn.getAttribute('data-align') || 'center';
+          sendAction('set-text-align', { align: al });
+          showToast('Text Align: ' + al.toUpperCase());
+        });
+      });
+      document.querySelectorAll('.remote-bg-chip').forEach(function(chip) {
+        chip.addEventListener('click', function() {
+          var bg = chip.getAttribute('data-bg');
+          if (bg) {
+            sendAction('set-background', { backgroundId: bg });
+            showToast('🎨 Background: ' + chip.textContent);
+          }
+        });
+      });
+
+      // Director Cues to Camera Crew
+      var crewCueInput = document.getElementById('crew-cue-input');
+      var btnSendCrewCue = document.getElementById('btn-send-crew-cue');
+      var btnClearCrewCue = document.getElementById('btn-clear-crew-cue');
+      if (btnSendCrewCue && crewCueInput) {
+        btnSendCrewCue.addEventListener('click', function() {
+          var txt = (crewCueInput.value || '').trim();
+          if (!txt) return;
+          sendAction('send-director-cue', { text: txt });
+          crewCueInput.value = '';
+          showToast('🎬 Cue sent to Camera Crew');
+        });
+      }
+      if (btnClearCrewCue) {
+        btnClearCrewCue.addEventListener('click', function() {
+          sendAction('clear-director-cue');
+          showToast('🎬 Camera Crew Cue Cleared');
+        });
+      }
+      document.querySelectorAll('.crew-cue-chip').forEach(function(chip) {
+        chip.addEventListener('click', function() {
+          var cue = chip.getAttribute('data-cue');
+          if (cue) {
+            sendAction('send-director-cue', { text: cue });
+            showToast('🎬 Sent: ' + cue);
+          }
+        });
       });
 
       // =====================================================================
@@ -3093,6 +3443,40 @@ renderCamerasUI(state);
             showToast('✓ Acknowledged to ZionCast operator');
           });
         }
+
+        // Sync TV Output, Recording, Zoom, Watermark, Font Size & Background pills
+        var tvToggleBtn = document.getElementById('btn-remote-toggle-tv');
+        if (tvToggleBtn) {
+          tvToggleBtn.textContent = state.displayOpen ? '🟢 TV Output LIVE (Tap to Close)' : '📺 Launch TV Output';
+        }
+        var recBadge = document.getElementById('remote-rec-badge');
+        if (recBadge) {
+          recBadge.textContent = state.tvRecordingActive ? (state.tvRecordingPaused ? 'PAUSED' : '● REC') : 'IDLE';
+          recBadge.style.color = state.tvRecordingActive ? (state.tvRecordingPaused ? '#fbbf24' : '#f87171') : '';
+        }
+        var zoomBadge = document.getElementById('remote-zoom-badge');
+        if (zoomBadge) {
+          var curZ = typeof state.liveCameraZoom === 'number' ? state.liveCameraZoom : 1;
+          zoomBadge.textContent = curZ.toFixed(1) + '×';
+        }
+        var wmBtn = document.getElementById('btn-remote-toggle-watermark');
+        if (wmBtn) {
+          wmBtn.textContent = state.cameraWatermarkEnabled ? '🏷️ Church Watermark: ON' : '🏷️ Church Watermark: OFF';
+        }
+        var fontBadge = document.getElementById('remote-font-badge');
+        if (fontBadge && state.fontSize) {
+          fontBadge.textContent = state.fontSize + 'px';
+        }
+        document.querySelectorAll('.remote-align-btn').forEach(function(b) {
+          var isMatch = b.getAttribute('data-align') === (state.textAlign || 'center');
+          b.style.borderColor = isMatch ? '#38bdf8' : '';
+          b.style.color = isMatch ? '#38bdf8' : '';
+        });
+        document.querySelectorAll('.remote-bg-chip').forEach(function(ch) {
+          var isMatch = ch.getAttribute('data-bg') === (state.backgroundId || '');
+          ch.style.borderColor = isMatch ? '#fbbf24' : '';
+          ch.style.color = isMatch ? '#fbbf24' : '';
+        });
       }
 
       var activeEventSource = null;
@@ -4194,6 +4578,7 @@ renderCamerasUI(state);
         <option value="2160">4K</option>
         <option value="1080">1080p</option>
         <option value="720" selected>720p HD</option>
+        <option value="540">540p (Weak Wi-Fi)</option>
         <option value="480">480p</option>
       </select>
       <button id="btn-crew-mic" class="c-btn" type="button" title="Talk to ZionCast desk operator (private — never goes to TV)">🎙️ Mic</button>
@@ -4314,7 +4699,10 @@ renderCamerasUI(state);
             if (inVideo && line.indexOf('a=fmtp:') === 0 && videoPts.length > 0) {
               var fMatch = line.match(/^a=fmtp:(\\d+)\\s+(.*)$/);
               if (fMatch && videoPts.indexOf(fMatch[1]) !== -1 && line.indexOf('x-google-max-bitrate') === -1) {
-                line = line + ';x-google-min-bitrate=1000;x-google-start-bitrate=3000;x-google-max-bitrate=' + kbps;
+                var targetKbps = kbps || 1800;
+                var minKbps = Math.min(1200, Math.max(350, Math.round(targetKbps * 0.45)));
+                var startKbps = Math.min(1600, Math.max(minKbps, Math.round(targetKbps * 0.7)));
+                line = line + ';x-google-min-bitrate=' + minKbps + ';x-google-start-bitrate=' + startKbps + ';x-google-max-bitrate=' + targetKbps;
               }
             }
             out.push(line);
@@ -4595,18 +4983,25 @@ renderCamerasUI(state);
 
       function getTargetVideoParams() {
         var hVal = parseInt(selRes.value, 10) || 720;
-        var baseBps = hVal >= 2160 ? 5000000 : (hVal >= 1080 ? 3000000 : (hVal >= 720 ? 1800000 : 900000));
-        var fps = 30;
+        var baseBps = hVal >= 2160 ? 4500000
+          : (hVal >= 1080 ? 2800000
+          : (hVal >= 720 ? 1800000
+          : (hVal >= 540 ? 1000000 : 750000)));
+        var fps = 24;
+        var scaleDown = 1.0;
+        // 'maintain-framerate' prevents choppy FPS drops; 1800kbps @ 24fps + 810kbps floor keeps sharp 720p without collapsing to 320x180
         var degPref = 'maintain-framerate';
-        // Ultra-stable zero-bufferbloat church Wi-Fi bitrates: crisp H.264 with zero lag and zero disconnects
+        // Multi-cam: give on-air camera sharp HD bitrate and scale off-air phones down to save Wi-Fi & laptop CPU
         if (activeCamCount >= 3) {
-          baseBps = isOnAir ? Math.min(baseBps, 2000000) : Math.min(baseBps, 700000);
-          fps = isOnAir ? 30 : 20;
+          baseBps = isOnAir ? Math.min(baseBps, 1600000) : Math.min(baseBps, 450000);
+          fps = isOnAir ? 24 : 15;
+          scaleDown = isOnAir ? 1.0 : 2.0;
         } else if (activeCamCount === 2) {
-          baseBps = isOnAir ? Math.min(baseBps, 2200000) : Math.min(baseBps, 900000);
-          fps = isOnAir ? 30 : 24;
+          baseBps = isOnAir ? Math.min(baseBps, 1800000) : Math.min(baseBps, 550000);
+          fps = isOnAir ? 24 : 15;
+          scaleDown = isOnAir ? 1.0 : 2.0;
         }
-        return { maxBps: baseBps, maxFps: fps, kbps: Math.round(baseBps / 1000), degPref: degPref };
+        return { maxBps: baseBps, maxFps: fps, scaleDown: scaleDown, kbps: Math.round(baseBps / 1000), degPref: degPref };
       }
 
       function applySenderHdParams(pc) {
@@ -4619,15 +5014,15 @@ renderCamerasUI(state);
               if (!p.encodings || !p.encodings.length) p.encodings = [{}];
               p.encodings[0].maxBitrate = vp.maxBps;
               p.encodings[0].maxFramerate = vp.maxFps;
-              p.encodings[0].scaleResolutionDownBy = 1.0;
-              p.degradationPreference = vp.degPref || 'maintain-resolution';
+              p.encodings[0].scaleResolutionDownBy = vp.scaleDown || 1.0;
+              p.degradationPreference = vp.degPref || 'maintain-framerate';
               sender.setParameters(p).catch(function() {
                 try {
                   var p2 = sender.getParameters() || {};
                   if (!p2.encodings || !p2.encodings.length) p2.encodings = [{}];
                   p2.encodings[0].maxBitrate = vp.maxBps;
                   p2.encodings[0].maxFramerate = vp.maxFps;
-                  p2.encodings[0].scaleResolutionDownBy = 1.0;
+                  p2.encodings[0].scaleResolutionDownBy = vp.scaleDown || 1.0;
                   sender.setParameters(p2).catch(function() {});
                 } catch (_) {}
               });
@@ -4789,11 +5184,15 @@ renderCamerasUI(state);
         if (!pendingIce[viewerId]) pendingIce[viewerId] = [];
         var pc = new RTCPeerConnection({ iceServers: [] });
         peers[viewerId] = pc;
+        var wantsVideo = !msg.audioOnly;
         localStream.getTracks().forEach(function(track) {
           if (track.kind === 'video') {
+            if (!wantsVideo) return;
             try { track.contentHint = 'motion'; } catch (_) {}
           }
-          pc.addTrack(track, localStream);
+          // Send video and audio in separate MediaStreams (distinct msid) so WebRTC RtpStreamsSynchronizer
+          // never drags live video jitterBufferDelay up to 600ms+ chasing an unplayed/muted audio NetEQ buffer!
+          pc.addTrack(track, new MediaStream([track]));
         });
         var peerReconnectTimer = null;
         var schedulePeerReannounce = function() {
@@ -5113,7 +5512,7 @@ renderCamerasUI(state);
           setupMsg.innerHTML = 'Camera blocked because this browser requires HTTPS.<br>On iPhone, download the 1-time certificate from ZionCast -> Trust in Settings -> Certificate Trust Settings.';
           return;
         }
-        var targetH = parseInt(selRes.value, 10) || 1080;
+        var targetH = parseInt(selRes.value, 10) || 720;
         var targetW = Math.round(targetH * 16 / 9);
         var isLand = (window.innerWidth || 1) >= (window.innerHeight || 1);
         var reqW = isLand ? targetW : targetH;
@@ -5132,16 +5531,16 @@ renderCamerasUI(state);
           var attempts = [];
           if (selectedDeviceId) {
             if (targetH >= 720) {
-              attempts.push({ video: { deviceId: { exact: selectedDeviceId }, width: { min: minW, ideal: reqW }, height: { min: minH, ideal: reqH }, frameRate: { ideal: 30 } }, audio: false });
+              attempts.push({ video: { deviceId: { exact: selectedDeviceId }, width: { min: minW, ideal: reqW }, height: { min: minH, ideal: reqH }, frameRate: { ideal: 24, max: 24 } }, audio: false });
             }
-            attempts.push({ video: { deviceId: { exact: selectedDeviceId }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 30 } }, audio: false });
+            attempts.push({ video: { deviceId: { exact: selectedDeviceId }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 24, max: 24 } }, audio: false });
           }
           if (targetH >= 720) {
-            attempts.push({ video: { facingMode: { exact: facingMode }, width: { min: minW, ideal: reqW }, height: { min: minH, ideal: reqH }, frameRate: { ideal: 30 } }, audio: false });
+            attempts.push({ video: { facingMode: { exact: facingMode }, width: { min: minW, ideal: reqW }, height: { min: minH, ideal: reqH }, frameRate: { ideal: 24, max: 24 } }, audio: false });
           }
-          attempts.push({ video: { facingMode: { exact: facingMode }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 30 } }, audio: false });
-          attempts.push({ video: { facingMode: { ideal: facingMode }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 30 } }, audio: false });
-          attempts.push({ video: { facingMode: { ideal: facingMode }, width: { ideal: isLand ? 1280 : 720 }, height: { ideal: isLand ? 720 : 1280 }, frameRate: { ideal: 30 } }, audio: false });
+          attempts.push({ video: { facingMode: { exact: facingMode }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 24, max: 24 } }, audio: false });
+          attempts.push({ video: { facingMode: { ideal: facingMode }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: 24, max: 24 } }, audio: false });
+          attempts.push({ video: { facingMode: { ideal: facingMode }, width: { ideal: isLand ? 1280 : 720 }, height: { ideal: isLand ? 720 : 1280 }, frameRate: { ideal: 24, max: 24 } }, audio: false });
           attempts.push({ video: true, audio: false });
           var stream = null;
           var lastCamErr = null;
@@ -5379,19 +5778,31 @@ renderCamerasUI(state);
         if (!pc || !pc.getStats) return;
         try {
           var stats = await pc.getStats();
-          var fw = 0, fh = 0, sentBytes = 0;
+          var fw = 0, fh = 0, sentBytes = 0, fps = 0, encTime = 0, encFrames = 0, encImpl = '', qualReason = '', rttMs = null;
           stats.forEach(function(r) {
             if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
               fw = r.frameWidth || fw;
               fh = r.frameHeight || fh;
               sentBytes = r.bytesSent || sentBytes;
+              fps = r.framesPerSecond || fps;
+              encTime = r.totalEncodeTime || encTime;
+              encFrames = r.framesEncoded || encFrames;
+              encImpl = r.encoderImplementation || encImpl;
+              qualReason = r.qualityLimitationReason || qualReason;
+            } else if ((r.type === 'remote-inbound-rtp' && r.kind === 'video') || (r.type === 'candidate-pair' && r.state === 'succeeded')) {
+              if (typeof r.roundTripTime === 'number') rttMs = Math.round(r.roundTripTime * 1000);
+              else if (typeof r.currentRoundTripTime === 'number') rttMs = Math.round(r.currentRoundTripTime * 1000);
             }
           });
-          var prev = pc.__lastTx || { bytes: 0, ts: Date.now(), stalled: 0 };
+          var prev = pc.__lastTx || { bytes: 0, ts: Date.now(), stalled: 0, encTime: 0, encFrames: 0 };
           var dt = Math.max(0.5, (Date.now() - prev.ts) / 1000);
+          var kbps = sentBytes > prev.bytes ? Math.round(((sentBytes - prev.bytes) * 8) / dt / 1000) : 0;
           var mbps = sentBytes > prev.bytes ? (((sentBytes - prev.bytes) * 8) / dt / 1000000).toFixed(1) : '';
+          var dEncFrames = Math.max(0, encFrames - (prev.encFrames || 0));
+          var dEncTime = Math.max(0, encTime - (prev.encTime || 0));
+          var encMsPerFrame = dEncFrames > 0 ? Number(((dEncTime / dEncFrames) * 1000).toFixed(2)) : null;
           var stalled = (sentBytes <= prev.bytes) ? ((prev.stalled || 0) + 1) : 0;
-          pc.__lastTx = { bytes: sentBytes, ts: Date.now(), stalled: stalled };
+          pc.__lastTx = { bytes: sentBytes, ts: Date.now(), stalled: stalled, encTime: encTime, encFrames: encFrames };
           var rw = (fw && fh) ? (fw + '×' + fh) : (videoEl.videoWidth ? (videoEl.videoWidth + '×' + videoEl.videoHeight) : '');
           if (resBadge && rw) resBadge.textContent = rw + (mbps ? (' • ' + mbps + 'M') : '');
           // 3. Detect stalled/zombie WebRTC sender (0 new bytes for 8+ seconds) and auto-heal
