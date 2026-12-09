@@ -9823,14 +9823,25 @@
         stageMicQrBox.style.display = 'flex';
         try {
           const info = (window.zionApi && window.zionApi.getRemoteInfo) ? await window.zionApi.getRemoteInfo() : state.wcamServerInfo;
-          const ip = (info && info.ip) ? info.ip : '127.0.0.1';
+          const ip = (info && (info.selectedIp || (info.localIps && info.localIps[0]) || info.ip)) || '127.0.0.1';
           const httpsPort = (info && info.httpsPort) ? info.httpsPort : 3443;
           const micUrl = `https://${ip}:${httpsPort}/mic`;
-          if (stageMicUrlEl) stageMicUrlEl.textContent = micUrl;
+          if (stageMicUrlEl) {
+            stageMicUrlEl.textContent = micUrl;
+            stageMicUrlEl.style.cursor = 'pointer';
+            stageMicUrlEl.title = 'Click to copy Stage Mic URL';
+            stageMicUrlEl.onclick = () => {
+              try {
+                navigator.clipboard.writeText(micUrl);
+                showToast(`📋 Copied Stage Mic URL: ${micUrl}`);
+              } catch (_) {}
+            };
+          }
           if (stageMicQrImg && window.zionApi && window.zionApi.generateQrDataUrl) {
             const qrRes = await window.zionApi.generateQrDataUrl(micUrl);
-            if (qrRes && qrRes.ok && qrRes.dataUrl) {
-              stageMicQrImg.src = qrRes.dataUrl;
+            const qrDataUrl = typeof qrRes === 'string' ? qrRes : (qrRes && qrRes.dataUrl);
+            if (qrDataUrl) {
+              stageMicQrImg.src = qrDataUrl;
             }
           }
         } catch (_) {}
