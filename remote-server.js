@@ -32,6 +32,8 @@ class RemoteServer {
     this.camDisconnectTimers = new Map();
     this.camZoomBySlot = new Map();
     this.crewMicSlots = new Set();
+    this.stageMicInfo = null;
+    this.stageMicDisconnectTimer = null;
     this.qrCodeDataUrl = '';
     this.qrCache = new Map();
     this.localIps = [];
@@ -362,6 +364,24 @@ class RemoteServer {
           if (err.code === 'EADDRINUSE' && currentPort < maxPort) {
             currentPort++;
             tryListen();
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             resolve(false);
           }
@@ -399,6 +419,24 @@ class RemoteServer {
           if (err.code === 'EADDRINUSE' && currentPort < maxPort) {
             currentPort++;
             tryListen();
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             console.error('[Remote Server] Failed to bind port:', err);
             resolve(false);
@@ -636,6 +674,21 @@ class RemoteServer {
       return;
     }
 
+    if (url.pathname === '/mic' || url.pathname === '/stage-mic') {
+      const hostHeader = String(req.headers.host || '');
+      const bareHost = hostHeader.replace(/:\d+$/, '');
+      if (!req.socket.encrypted && bareHost && bareHost !== '127.0.0.1' && bareHost !== 'localhost') {
+        res.writeHead(302, {
+          Location: `https://${bareHost}:${this.httpsPort}${url.pathname}${url.search}`
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(this.getStageMicHtml());
+      return;
+    }
+
     if (url.pathname === '/cam' || url.pathname === '/camera') {
       const hostHeader = String(req.headers.host || '');
       const bareHost = hostHeader.replace(/:\d+$/, '');
@@ -696,11 +749,17 @@ class RemoteServer {
         this.camDisconnectTimers.delete(slot);
       }
 
+      if (role === 'stage-mic' && this.stageMicDisconnectTimer) {
+        clearTimeout(this.stageMicDisconnectTimer);
+        this.stageMicDisconnectTimer = null;
+      }
+
       // Send current active wireless cams & status immediately
       res.write(`data: ${JSON.stringify({
         type: 'wcam-sync',
         assignedSlot: role === 'publisher' ? slot : undefined,
         cams: Array.from(this.offlineCams.values()),
+        stageMic: this.stageMicInfo,
         crewMicSlots: Array.from(this.crewMicSlots),
         camZooms: Object.fromEntries(this.camZoomBySlot.entries()),
         status: {
@@ -714,6 +773,21 @@ class RemoteServer {
 
       req.on('close', () => {
         this.camSignalClients.delete(clientObj);
+        if (role === 'stage-mic') {
+          const hasOtherMic = Array.from(this.camSignalClients).some(c => c.role === 'stage-mic');
+          if (hasOtherMic) return;
+          if (this.stageMicDisconnectTimer) clearTimeout(this.stageMicDisconnectTimer);
+          this.stageMicDisconnectTimer = setTimeout(() => {
+            this.stageMicDisconnectTimer = null;
+            const stillOpen = Array.from(this.camSignalClients).some(c => c.role === 'stage-mic');
+            if (stillOpen) return;
+            if (this.stageMicInfo) {
+              this.stageMicInfo = null;
+              this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
+            }
+          }, 15000);
+          return;
+        }
         if (role === 'publisher' && slot) {
           // If another publisher SSE for this slot is already open, ignore stale close
           const hasOtherPub = Array.from(this.camSignalClients).some(c => c.role === 'publisher' && c.slot === slot);
@@ -803,6 +877,24 @@ class RemoteServer {
             if (this.onActionCallback) {
               this.onActionCallback('wcam-offline-changed', { cams: Array.from(this.offlineCams.values()) });
             }
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             if (msg.type === 'crew-mic-start') this.crewMicSlots.add(slot);
             else if (msg.type === 'crew-mic-stop') this.crewMicSlots.delete(slot);
@@ -2550,6 +2642,24 @@ class RemoteServer {
           if (activeLibCategory === 'new') {
             libBrowserWrap.style.display = 'none';
             libNewCustomWrap.style.display = 'flex';
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             libBrowserWrap.style.display = 'block';
             libNewCustomWrap.style.display = 'none';
@@ -2965,6 +3075,24 @@ class RemoteServer {
           document.querySelectorAll('.ver-pill-btn').forEach(function(b) { b.classList.toggle('active', b === btn); });
           if (bibleSearchInput.value.trim()) {
             runBibleQuery(bibleSearchInput.value.trim());
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             initBibleBooks(activeBibleVer, true);
           }
@@ -3214,6 +3342,24 @@ class RemoteServer {
             var modeLbl = state.cameraMode === 'preacher' ? 'Preacher Mode' : 'Worship BG';
             statusEl.textContent = '🔴 ON AIR: ' + activeLbl + ' (' + modeLbl + ')';
             statusEl.style.color = state.cameraMode === 'preacher' ? '#f87171' : '#22d3ee';
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             statusEl.textContent = 'Camera: Standby (Off)';
             statusEl.style.color = '#94a3b8';
@@ -3292,7 +3438,25 @@ class RemoteServer {
               badge.style.background = state.cameraMode === 'preacher' ? '#ef4444' : '#06b6d4';
               badge.style.color = '#fff';
               badge.textContent = state.cameraMode === 'preacher' ? '🔴 ON AIR' : '🎵 WORSHIP BG';
-            } else {
+            } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
+          } else {
               badge.style.background = 'rgba(16, 185, 129, 0.15)';
               badge.style.color = '#34d399';
               badge.textContent = 'READY';
@@ -3400,6 +3564,24 @@ renderCamerasUI(state);
             btnCdTv.style.background = 'rgba(16, 185, 129, 0.22)';
             btnCdTv.style.borderColor = '#10b981';
             btnCdTv.style.color = '#34d399';
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             btnCdTv.textContent = '🔴 Hidden on TV (Tap to Show)';
             btnCdTv.style.background = '';
@@ -3420,6 +3602,24 @@ renderCamerasUI(state);
           if (state.stageMessageActive && state.stageMessage) {
             stageStatus.style.display = 'block';
             stageStatus.textContent = '● Active on Stage: "' + state.stageMessage + '"';
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             stageStatus.style.display = 'none';
           }
@@ -3437,6 +3637,24 @@ renderCamerasUI(state);
             meetCard.style.display = 'flex';
             if (meetCodeEl) meetCodeEl.textContent = state.meetCode || 'ACTIVE';
             if (meetJoinBtn) meetJoinBtn.href = state.meetUrl;
+          } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             meetCard.style.display = 'none';
           }
@@ -5389,7 +5607,25 @@ renderCamerasUI(state);
               var cmSenderId = msg.viewerId || 'default';
               if (crewMicPc && crewMicPc.remoteDescription && crewMicPc.remoteDescription.type) {
                 crewMicPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function() {});
-              } else {
+              } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
+          } else {
                 if (!pendingCrewIceByViewer[cmSenderId]) pendingCrewIceByViewer[cmSenderId] = [];
                 pendingCrewIceByViewer[cmSenderId].push(msg.candidate);
               }
@@ -5397,7 +5633,25 @@ renderCamerasUI(state);
               var tbSenderId = msg.viewerId || 'default';
               if (talkbackPc && talkbackPc.remoteDescription && talkbackPc.remoteDescription.type) {
                 talkbackPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function() {});
-              } else {
+              } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
+          } else {
                 if (!pendingTalkIceByViewer[tbSenderId]) pendingTalkIceByViewer[tbSenderId] = [];
                 pendingTalkIceByViewer[tbSenderId].push(msg.candidate);
               }
@@ -5417,7 +5671,25 @@ renderCamerasUI(state);
               var targetPc = peers[msg.viewerId];
               if (targetPc && targetPc.remoteDescription && targetPc.remoteDescription.type) {
                 targetPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function() {});
-              } else {
+              } else if (msg.type === 'stage-mic-hello') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = {
+              pubId: msg.pubId || '',
+              label: msg.label || 'Stage Speaker Mic Phone',
+              connectedAt: Date.now()
+            };
+            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
+          } else if (msg.type === 'stage-mic-bye') {
+            if (this.stageMicDisconnectTimer) {
+              clearTimeout(this.stageMicDisconnectTimer);
+              this.stageMicDisconnectTimer = null;
+            }
+            this.stageMicInfo = null;
+            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
+          } else {
                 if (!pendingIce[msg.viewerId]) pendingIce[msg.viewerId] = [];
                 pendingIce[msg.viewerId].push(msg.candidate);
               }
@@ -5866,6 +6138,360 @@ renderCamerasUI(state);
       connectSignalSSE();
       pollCamStatus();
       setInterval(pollCamStatus, 3000);
+    })();
+  </script>
+</body>
+</html>`;
+  }
+
+  getStageMicHtml() {
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#070b12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ZionCast Mic">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <title>ZionCast Stage Speaker Microphone</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    html, body { width: 100%; height: 100%; background: #070b12; color: #f8fafc; overflow: hidden; }
+    .mic-shell { display: flex; flex-direction: column; align-items: center; justify-content: space-between; width: 100%; height: 100%; padding: 20px 18px 26px; max-width: 460px; margin: 0 auto; }
+    .mic-top { width: 100%; display: flex; align-items: center; justify-content: space-between; }
+    .mic-brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1rem; }
+    .mic-brand img { width: 32px; height: 32px; border-radius: 8px; }
+    .status-pill { font-size: 0.72rem; font-weight: 800; padding: 5px 11px; border-radius: 999px; background: #1e293b; color: #94a3b8; border: 1px solid rgba(255,255,255,0.12); letter-spacing: 0.05em; }
+    .status-pill.live { background: rgba(16, 185, 129, 0.2); color: #34d399; border-color: rgba(52, 211, 153, 0.5); }
+    .status-pill.muted { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); }
+    .mic-center { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 18px; text-align: center; }
+    .mic-orb { width: 120px; height: 120px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #1e293b, #0f172a); border: 2px solid rgba(56, 189, 248, 0.35); display: flex; align-items: center; justify-content: center; font-size: 3rem; transition: transform 0.12s ease, box-shadow 0.2s ease, border-color 0.2s ease; }
+    .mic-orb.live { border-color: #34d399; box-shadow: 0 0 36px rgba(16, 185, 129, 0.35); }
+    .mic-title { font-size: 1.25rem; font-weight: 800; }
+    .mic-sub { font-size: 0.82rem; color: #94a3b8; line-height: 1.45; max-width: 340px; }
+    .vu-wrap { width: 100%; background: #0f172a; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+    .vu-head { display: flex; justify-content: space-between; font-size: 0.74rem; color: #94a3b8; font-weight: 700; }
+    .vu-track { width: 100%; height: 14px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .vu-fill { width: 0%; height: 100%; background: linear-gradient(90deg, #10b981 0%, #34d399 65%, #f59e0b 85%, #ef4444 100%); border-radius: 999px; transition: width 0.08s linear; }
+    .mic-actions { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+    .mic-btn { width: 100%; padding: 15px 18px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.14); background: #1e293b; color: #f8fafc; font-size: 1rem; font-weight: 800; cursor: pointer; }
+    .mic-btn.primary { background: linear-gradient(135deg, #10b981, #059669); border-color: #34d399; color: #052e16; }
+    .mic-btn.danger { background: linear-gradient(135deg, #ef4444, #dc2626); border-color: #f87171; color: #fff; }
+    .mic-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .mic-btn-sm { padding: 11px 12px; border-radius: 11px; border: 1px solid rgba(255,255,255,0.14); background: #111827; color: #e2e8f0; font-size: 0.8rem; font-weight: 700; cursor: pointer; }
+    .mic-btn-sm.active { border-color: #38bdf8; color: #7dd3fc; background: rgba(56, 189, 248, 0.14); }
+  </style>
+</head>
+<body>
+  <div class="mic-shell">
+    <div class="mic-top">
+      <div class="mic-brand">
+        <img src="/icon.png" alt="ZionCast">
+        <span>ZionCast Stage Mic</span>
+      </div>
+      <span id="mic-status-pill" class="status-pill">READY</span>
+    </div>
+
+    <div class="mic-center">
+      <div id="mic-orb" class="mic-orb">🎙️</div>
+      <div>
+        <div class="mic-title">Dedicated Speaker Microphone</div>
+        <p id="mic-sub-text" class="mic-sub">Place this phone near your church speaker or soundboard. Camera operators can talk freely without entering the recording.</p>
+      </div>
+
+      <div class="vu-wrap">
+        <div class="vu-head">
+          <span>LIVE AUDIO LEVEL</span>
+          <span id="mic-db-label">IDLE</span>
+        </div>
+        <div class="vu-track">
+          <div id="mic-vu-fill" class="vu-fill"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="mic-actions">
+      <button id="btn-mic-toggle" type="button" class="mic-btn primary">🎙️ Start Stage Mic</button>
+      <div class="mic-row">
+        <button id="btn-mic-mute" type="button" class="mic-btn-sm" disabled>🔊 Mic Active</button>
+        <button id="btn-mic-pa" type="button" class="mic-btn-sm active">🎚️ PA Mode: ON</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function() {
+      var pubId = 'mic-' + Math.random().toString(36).slice(2, 9);
+      var sse = null;
+      var localStream = null;
+      var rawMicStream = null;
+      var audioCtx = null;
+      var analyser = null;
+      var vuRaf = null;
+      var peers = {};
+      var pendingIce = {};
+      var isLive = false;
+      var isMuted = false;
+      var paMode = true;
+      var wakeLock = null;
+
+      var statusPill = document.getElementById('mic-status-pill');
+      var orbEl = document.getElementById('mic-orb');
+      var subText = document.getElementById('mic-sub-text');
+      var dbLabel = document.getElementById('mic-db-label');
+      var vuFill = document.getElementById('mic-vu-fill');
+      var btnToggle = document.getElementById('btn-mic-toggle');
+      var btnMute = document.getElementById('btn-mic-mute');
+      var btnPa = document.getElementById('btn-mic-pa');
+
+      async function sendSignal(payload) {
+        try {
+          await fetch('/api/cam-signal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+        } catch (_) {}
+      }
+
+      function updateUI() {
+        if (isLive) {
+          btnToggle.textContent = '⏹ Stop Stage Mic';
+          btnToggle.className = 'mic-btn danger';
+          btnMute.disabled = false;
+          btnMute.textContent = isMuted ? '🔇 Muted (Tap to Unmute)' : '🔊 Mic Active';
+          btnMute.classList.toggle('active', !isMuted);
+          statusPill.textContent = isMuted ? 'MUTED' : '● LIVE TO DESK';
+          statusPill.className = 'status-pill ' + (isMuted ? 'muted' : 'live');
+          orbEl.classList.toggle('live', !isMuted);
+        } else {
+          btnToggle.textContent = '🎙️ Start Stage Mic';
+          btnToggle.className = 'mic-btn primary';
+          btnMute.disabled = true;
+          btnMute.textContent = '🔊 Mic Active';
+          btnMute.classList.remove('active');
+          statusPill.textContent = 'READY';
+          statusPill.className = 'status-pill';
+          orbEl.classList.remove('live');
+          vuFill.style.width = '0%';
+          dbLabel.textContent = 'IDLE';
+        }
+        btnPa.textContent = paMode ? '🎚️ PA Limiter: ON' : '🎚️ PA Limiter: OFF';
+        btnPa.classList.toggle('active', paMode);
+      }
+
+      async function requestWakeLock() {
+        try {
+          if (navigator.wakeLock && navigator.wakeLock.request && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request('screen');
+            wakeLock.addEventListener('release', function() { wakeLock = null; });
+          }
+        } catch (_) {}
+      }
+
+      function releaseWakeLock() {
+        try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (_) {}
+      }
+
+      function startVuMeter() {
+        if (!analyser) return;
+        var buf = new Uint8Array(analyser.fftSize);
+        function tick() {
+          if (!isLive || !analyser) return;
+          analyser.getByteTimeDomainData(buf);
+          var sum = 0;
+          for (var i = 0; i < buf.length; i++) {
+            var v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          var rms = Math.sqrt(sum / buf.length);
+          var pct = isMuted ? 0 : Math.min(100, Math.round(rms * 280));
+          vuFill.style.width = pct + '%';
+          dbLabel.textContent = isMuted ? 'MUTED' : (pct > 85 ? 'LOUD' : (pct > 12 ? 'GOOD' : 'QUIET'));
+          orbEl.style.transform = isMuted ? 'scale(1)' : ('scale(' + (1 + Math.min(0.12, rms * 0.6)).toFixed(3) + ')');
+          vuRaf = requestAnimationFrame(tick);
+        }
+        vuRaf = requestAnimationFrame(tick);
+      }
+
+      function connectSSE(onReady) {
+        if (sse && sse.readyState === 1) {
+          if (onReady) onReady();
+          return;
+        }
+        if (sse) { try { sse.close(); } catch (_) {} }
+        sse = new EventSource('/api/cam-events?role=stage-mic&slot=stage-mic&pubId=' + encodeURIComponent(pubId));
+        sse.onopen = function() {
+          if (onReady) onReady();
+        };
+        sse.onmessage = async function(ev) {
+          try {
+            var msg = JSON.parse(ev.data);
+            if (msg.type === 'stage-mic-offer' && msg.viewerId && msg.sdp) {
+              await handleOffer(msg);
+            } else if (msg.type === 'stage-mic-ice' && msg.viewerId && msg.candidate) {
+              var pc = peers[msg.viewerId];
+              if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+                await pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function() {});
+              } else {
+                if (!pendingIce[msg.viewerId]) pendingIce[msg.viewerId] = [];
+                pendingIce[msg.viewerId].push(msg.candidate);
+              }
+            } else if (msg.type === 'stage-mic-viewer-bye' && msg.viewerId) {
+              if (peers[msg.viewerId]) {
+                try { peers[msg.viewerId].close(); } catch (_) {}
+                delete peers[msg.viewerId];
+              }
+            }
+          } catch (_) {}
+        };
+        sse.onerror = function() {
+          if (isLive) {
+            setTimeout(function() {
+              if (isLive) connectSSE(function() {
+                sendSignal({ type: 'stage-mic-hello', pubId: pubId, label: 'Stage Speaker Mic Phone' });
+              });
+            }, 2500);
+          }
+        };
+      }
+
+      async function handleOffer(msg) {
+        var viewerId = msg.viewerId;
+        if (!viewerId || !localStream) return;
+        if (peers[viewerId]) { try { peers[viewerId].close(); } catch (_) {} }
+        var pc = new RTCPeerConnection({ iceServers: [] });
+        peers[viewerId] = pc;
+        localStream.getAudioTracks().forEach(function(t) { pc.addTrack(t, localStream); });
+        pc.onicecandidate = function(ev) {
+          if (ev.candidate) {
+            sendSignal({
+              type: 'stage-mic-ice',
+              targetRole: 'viewer',
+              viewerId: viewerId,
+              candidate: ev.candidate
+            });
+          }
+        };
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        var q = pendingIce[viewerId] || [];
+        if (q.length) {
+          pendingIce[viewerId] = [];
+          for (var i = 0; i < q.length; i++) {
+            await pc.addIceCandidate(new RTCIceCandidate(q[i])).catch(function() {});
+          }
+        }
+        var ans = await pc.createAnswer();
+        // Boost Opus audio bitrate to 128kbps for rich worship music & preaching clarity
+        var sdp = (ans.sdp || '').replace(/a=fmtp:(\\d+)\\s+([^\\r\\n]*)/g, function(full, pt, rest) {
+          if (rest.indexOf('minptime') !== -1 && rest.indexOf('maxaveragebitrate') === -1) {
+            return 'a=fmtp:' + pt + ' ' + rest + ';maxaveragebitrate=128000;stereo=0;cbr=0';
+          }
+          return full;
+        });
+        await pc.setLocalDescription(new RTCSessionDescription({ type: ans.type, sdp: sdp }));
+        await sendSignal({
+          type: 'stage-mic-answer',
+          targetRole: 'viewer',
+          viewerId: viewerId,
+          sdp: pc.localDescription
+        });
+      }
+
+      async function startStageMic() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          subText.textContent = 'Microphone requires HTTPS. Trust the 1-time ZionCast certificate or open over HTTPS.';
+          return;
+        }
+        try {
+          rawMicStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: paMode,
+              channelCount: 1,
+              sampleRate: 48000
+            },
+            video: false
+          });
+          var AudioCtx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioCtx();
+          if (audioCtx.state === 'suspended') await audioCtx.resume().catch(function() {});
+          var src = audioCtx.createMediaStreamSource(rawMicStream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 512;
+          if (paMode) {
+            // Soft brickwall limiter so placing phone close to a church speaker never clips!
+            var comp = audioCtx.createDynamicsCompressor();
+            comp.threshold.value = -18;
+            comp.knee.value = 20;
+            comp.ratio.value = 6;
+            comp.attack.value = 0.003;
+            comp.release.value = 0.15;
+            var dest = audioCtx.createMediaStreamDestination();
+            src.connect(comp);
+            comp.connect(analyser);
+            comp.connect(dest);
+            localStream = dest.stream;
+          } else {
+            src.connect(analyser);
+            localStream = rawMicStream;
+          }
+          isLive = true;
+          isMuted = false;
+          updateUI();
+          requestWakeLock();
+          startVuMeter();
+          connectSSE(function() {
+            sendSignal({ type: 'stage-mic-hello', pubId: pubId, label: 'Stage Speaker Mic Phone' });
+          });
+        } catch (err) {
+          subText.textContent = 'Could not access microphone: ' + (err && err.message ? err.message : err);
+        }
+      }
+
+      function stopStageMic() {
+        isLive = false;
+        isMuted = false;
+        if (vuRaf) { cancelAnimationFrame(vuRaf); vuRaf = null; }
+        releaseWakeLock();
+        sendSignal({ type: 'stage-mic-bye', pubId: pubId });
+        Object.keys(peers).forEach(function(k) { try { peers[k].close(); } catch (_) {} });
+        peers = {};
+        pendingIce = {};
+        if (rawMicStream) { rawMicStream.getTracks().forEach(function(t) { t.stop(); }); rawMicStream = null; }
+        localStream = null;
+        if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+        analyser = null;
+        if (sse) { try { sse.close(); } catch (_) {} sse = null; }
+        updateUI();
+      }
+
+      btnToggle.addEventListener('click', function() {
+        if (isLive) stopStageMic();
+        else startStageMic();
+      });
+      btnMute.addEventListener('click', function() {
+        if (!isLive || !localStream) return;
+        isMuted = !isMuted;
+        localStream.getAudioTracks().forEach(function(t) { t.enabled = !isMuted; });
+        updateUI();
+      });
+      btnPa.addEventListener('click', function() {
+        paMode = !paMode;
+        updateUI();
+        if (isLive) {
+          stopStageMic();
+          setTimeout(startStageMic, 150);
+        }
+      });
+      window.addEventListener('beforeunload', function() {
+        if (isLive) sendSignal({ type: 'stage-mic-bye', pubId: pubId });
+      });
+      updateUI();
     })();
   </script>
 </body>

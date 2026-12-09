@@ -2,6 +2,7 @@ const { app, BrowserWindow, screen, ipcMain, dialog, Menu, shell, session, safeS
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
+const { spawn } = require('child_process');
 const remoteServer = require('./remote-server.js');
 
 // Ensure high-performance GPU acceleration & zero background throttling
@@ -1310,6 +1311,145 @@ function getTvRecordingsDir() {
   return recDir;
 }
 
+let tvRecMimeType = '';
+let tvRecHasAudio = true;
+
+function resolveFfmpegBinary() {
+  try {
+    let bin = require('ffmpeg-static');
+    if (bin) {
+      // When packaged in Electron ASAR, ffmpeg-static lives in app.asar.unpacked
+      if (bin.includes('app.asar') && !bin.includes('app.asar.unpacked')) {
+        const unpacked = bin.replace('app.asar', 'app.asar.unpacked');
+        if (fs.existsSync(unpacked)) return unpacked;
+      }
+      if (fs.existsSync(bin)) return bin;
+    }
+  } catch (_) {}
+  return 'ffmpeg';
+}
+
+function runFfmpeg(ffmpegBin, args) {
+  return new Promise((resolve) => {
+    let stderr = '';
+    let child = null;
+    try {
+      child = spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (err) {
+      return resolve({ ok: false, code: -1, stderr: err && err.message ? err.message : String(err) });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+        if (stderr.length > 6000) stderr = stderr.slice(-4000);
+      });
+    }
+    child.on('error', (err) => {
+      resolve({ ok: false, code: -1, stderr: err && err.message ? err.message : String(err) });
+    });
+    child.on('close', (code) => {
+      resolve({ ok: code === 0, code: typeof code === 'number' ? code : -1, stderr });
+    });
+  });
+}
+
+async function ensureIosCompatibleMp4(inputPath, recordedMime = '', hasAudio = true) {
+  if (!inputPath || !fs.existsSync(inputPath)) {
+    return { ok: false, filePath: inputPath, fileName: path.basename(inputPath || ''), bytes: 0 };
+  }
+  const origBytes = (() => { try { return fs.statSync(inputPath).size; } catch (_) { return 0; } })();
+  if (origBytes <= 0) {
+    return { ok: true, filePath: inputPath, fileName: path.basename(inputPath), bytes: 0 };
+  }
+
+  const ffmpegBin = resolveFfmpegBinary();
+  const dir = path.dirname(inputPath);
+  const baseNoExt = path.basename(inputPath).replace(/\.[^.]+$/, '');
+  const finalMp4Name = `${baseNoExt}.mp4`;
+  const finalMp4Path = path.join(dir, finalMp4Name);
+  const tempOutPath = path.join(dir, `${baseNoExt}.ios-tmp.mp4`);
+
+  const mimeLower = String(recordedMime || '').toLowerCase();
+  const isNativeAvcAacMp4 = inputPath.toLowerCase().endsWith('.mp4') &&
+    (mimeLower.includes('avc1') || mimeLower.includes('h264')) &&
+    (!hasAudio || mimeLower.includes('mp4a') || mimeLower.includes('aac'));
+
+  const cleanupTemp = () => {
+    try { if (fs.existsSync(tempOutPath)) fs.unlinkSync(tempOutPath); } catch (_) {}
+  };
+
+  // 1. Fast remux if already H.264 (avc1) + AAC MP4: converts Chromium fMP4 into faststart MP4 for iOS Photos
+  if (isNativeAvcAacMp4) {
+    cleanupTemp();
+    const remuxArgs = [
+      '-y', '-i', inputPath,
+      '-map', '0:v:0',
+      '-map', '0:a?',
+      '-c', 'copy',
+      '-tag:v', 'avc1',
+      '-movflags', '+faststart',
+      tempOutPath
+    ];
+    const remuxRes = await runFfmpeg(ffmpegBin, remuxArgs);
+    if (remuxRes.ok && fs.existsSync(tempOutPath)) {
+      const outSize = fs.statSync(tempOutPath).size;
+      if (outSize > 0) {
+        try {
+          fs.unlinkSync(inputPath);
+          fs.renameSync(tempOutPath, finalMp4Path);
+          return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: true, transcoded: false, format: 'mp4' };
+        } catch (_) {}
+      }
+    }
+    cleanupTemp();
+  }
+
+  // 2. Full iOS-compatible H.264 (avc1) + yuv420p + AAC + faststart transcode (handles .webm fallback or non-avc1 MP4)
+  cleanupTemp();
+  const transcodeArgs = [
+    '-y', '-i', inputPath,
+    '-map', '0:v:0',
+    '-map', '0:a?',
+    '-c:v', 'libx264',
+    '-profile:v', 'high',
+    '-level', '4.1',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-pix_fmt', 'yuv420p',
+    '-tag:v', 'avc1',
+    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'] : ['-an']),
+    '-movflags', '+faststart',
+    tempOutPath
+  ];
+  const txRes = await runFfmpeg(ffmpegBin, transcodeArgs);
+  if (txRes.ok && fs.existsSync(tempOutPath)) {
+    const outSize = fs.statSync(tempOutPath).size;
+    if (outSize > 0) {
+      try {
+        if (fs.existsSync(finalMp4Path) && finalMp4Path !== inputPath) {
+          try { fs.unlinkSync(finalMp4Path); } catch (_) {}
+        }
+        try { fs.unlinkSync(inputPath); } catch (_) {}
+        fs.renameSync(tempOutPath, finalMp4Path);
+        return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: false, transcoded: true, format: 'mp4' };
+      } catch (_) {}
+    }
+  }
+
+  // 3. Safe fallback: never lose the recording if ffmpeg is missing or fails
+  cleanupTemp();
+  return {
+    ok: true,
+    filePath: inputPath,
+    fileName: path.basename(inputPath),
+    bytes: origBytes,
+    remuxed: false,
+    transcoded: false,
+    format: path.extname(inputPath).replace(/^\./, '').toLowerCase() || 'webm',
+    warning: txRes.stderr ? 'Saved in original format (MP4 conversion failed)' : 'Saved in original format'
+  };
+}
+
 function finalizeTvRecStreamSync() {
   if (tvRecStream) {
     try { tvRecStream.end(); } catch (_) {}
@@ -1359,6 +1499,8 @@ ipcMain.handle('tv-rec-start', async (_event, opts = {}) => {
     const pad2 = n => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
     const ext = (opts && opts.ext === 'mp4') ? 'mp4' : 'webm';
+    tvRecMimeType = String((opts && opts.mimeType) || '');
+    tvRecHasAudio = !(opts && opts.hasAudio === false);
     const rawPrefix = String((opts && opts.prefix) || 'ZionCast-Service').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'ZionCast-Service';
     tvRecFileName = `${rawPrefix}-${stamp}.${ext}`;
     tvRecFilePath = path.join(recordingsDir, tvRecFileName);
@@ -1404,7 +1546,19 @@ ipcMain.handle('tv-rec-stop', async () => {
       });
     }
     tvRecStartedAt = 0;
-    return { ok: true, filePath, fileName, bytes, durationSec };
+    const finalized = await ensureIosCompatibleMp4(filePath, tvRecMimeType, tvRecHasAudio);
+    tvRecMimeType = '';
+    return {
+      ok: true,
+      filePath: finalized.filePath || filePath,
+      fileName: finalized.fileName || fileName,
+      bytes: typeof finalized.bytes === 'number' ? finalized.bytes : bytes,
+      durationSec,
+      format: finalized.format || 'mp4',
+      remuxed: !!finalized.remuxed,
+      transcoded: !!finalized.transcoded,
+      warning: finalized.warning || ''
+    };
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }

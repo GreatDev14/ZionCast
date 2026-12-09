@@ -1894,13 +1894,34 @@ My chains are gone, I've been set free..."></textarea>
             </select>
           </div>
           <div class="form-group" style="margin: 0;">
-            <label class="pads-field-lbl">Audio Source (Phone Camera / Mixer)</label>
+            <label class="pads-field-lbl">Audio Source (Stage Mic / Camera / Mixer)</label>
             <select id="tv-rec-audio-source" class="select-custom pads-studio-select">
-              <option value="phone-auto" selected>📹 Phone Camera Mic (Auto-Follow Live Cam)</option>
+              <option value="stage-mic" selected>🎙️ Dedicated Stage Mic Phone ONLY (/mic) — Exclusive Audio!</option>
+              <option value="stage-mic-and-mic">🎙️ Stage Mic Phone + 💻 Laptop/Mixer (Mixed)</option>
+              <option value="phone-auto">📹 Phone Camera Mic (Auto-Follow Live Cam)</option>
               <option value="phone-and-mic">📹 Phone Camera + 💻 Laptop/Mixer (Mixed)</option>
               <option value="default">💻 Laptop Mic / USB Mixer Only</option>
               <option value="none">🔇 No Audio (Video Only)</option>
             </select>
+          </div>
+        </div>
+
+        <!-- Dedicated Stage Speaker Mic Phone Strip (Keeps Camera Operators' Voices Out of Recording!) -->
+        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <span id="tv-rec-stage-mic-status" style="font-size: 0.78rem; font-weight: 700; color: #94a3b8;">○ Stage Mic Phone: Not Connected</span>
+              <span style="font-size: 0.7rem; color: #64748b;">Place an extra phone near your church speaker — camera operators can talk freely without being recorded.</span>
+            </div>
+            <button id="btn-tv-rec-stage-mic-qr" type="button" class="tv-rec-btn-secondary" style="padding: 6px 10px; font-size: 0.74rem; white-space: nowrap;">📱 Connect Mic Phone</button>
+          </div>
+          <div id="tv-rec-stage-mic-qr-box" style="display: none; align-items: center; gap: 12px; padding-top: 8px; border-top: 1px dashed rgba(255,255,255,0.12);">
+            <img id="tv-rec-stage-mic-qr-img" src="" alt="Stage Mic QR" style="width: 112px; height: 112px; border-radius: 8px; background: #fff; padding: 4px; flex-shrink: 0;">
+            <div style="display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1;">
+              <div style="font-size: 0.76rem; font-weight: 700; color: #34d399;">Scan with Dedicated Mic Phone</div>
+              <div style="font-size: 0.7rem; color: #94a3b8; line-height: 1.4;">1. Connect mic phone to the same church Wi-Fi / Hotspot.<br>2. Scan this QR or open URL below, tap <strong>Start Stage Mic</strong>, and set phone near the church speaker.</div>
+              <div id="tv-rec-stage-mic-url" style="font-size: 0.72rem; font-family: monospace; color: #38bdf8; word-break: break-all;"></div>
+            </div>
           </div>
         </div>
 

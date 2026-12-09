@@ -1648,7 +1648,7 @@
   function syncControlWcamPeersForLiveState() {
     const liveSlot = getLiveOfflineWcamSlotOnTv();
     if (!liveSlot) clearWcamMirrorImages('both');
-    const recNeedsAudio = !!window.__zcTvRecordingActive;
+    const recNeedsAudio = !!(window.__zcTvRecordingActive && window.__zcTvRecordingNeedsCamAudio);
     const cams = Array.isArray(state.offlineWirelessCams) ? state.offlineWirelessCams : [];
     for (const c of cams) {
       const s = String(c.slot);
@@ -1828,6 +1828,96 @@
       console.warn('[Control WCam Offer Error]', err);
     }
     return offlineControlWcamStreams.get(cleanSlot) || null;
+  }
+
+  // =========================================================================
+  // 5b. DEDICATED STAGE SPEAKER MIC PHONE (/mic) — AUDIO-ONLY WEBRTC RECEIVER
+  // =========================================================================
+  let stageMicPc = null;
+  let stageMicStream = null;
+  let stageMicPendingIce = [];
+  let stageMicAudioSink = null;
+
+  function updateStageMicStatusUI() {
+    const lbl = document.getElementById('tv-rec-stage-mic-status');
+    const isLive = !!(stageMicStream && stageMicStream.getAudioTracks().some(t => t.readyState === 'live'));
+    if (lbl) {
+      if (isLive) {
+        lbl.textContent = '● Stage Mic Phone LIVE — Camera Crew Voices Isolated!';
+        lbl.style.color = '#34d399';
+      } else {
+        lbl.textContent = '○ Stage Mic Phone: Not Connected';
+        lbl.style.color = '#94a3b8';
+      }
+    }
+  }
+
+  function stopStageMicReceiver() {
+    if (stageMicPc) {
+      try { stageMicPc.close(); } catch (_) {}
+      stageMicPc = null;
+    }
+    stageMicPendingIce = [];
+    stageMicStream = null;
+    if (stageMicAudioSink) {
+      try { stageMicAudioSink.pause(); stageMicAudioSink.srcObject = null; stageMicAudioSink.remove(); } catch (_) {}
+      stageMicAudioSink = null;
+    }
+    updateStageMicStatusUI();
+  }
+
+  async function startStageMicReceiver() {
+    stopStageMicReceiver();
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    stageMicPc = pc;
+    stageMicPendingIce = [];
+    try { pc.addTransceiver('audio', { direction: 'recvonly' }); } catch (_) {}
+
+    pc.ontrack = (ev) => {
+      if (stageMicPc !== pc) return;
+      stageMicStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      // Keep a muted audio sink attached so Chromium continuously decodes the live Opus track for the recorder!
+      const el = document.createElement('audio');
+      el.autoplay = true;
+      el.playsInline = true;
+      el.muted = true;
+      el.srcObject = stageMicStream;
+      el.style.display = 'none';
+      document.body.appendChild(el);
+      el.play().catch(() => {});
+      stageMicAudioSink = el;
+      updateStageMicStatusUI();
+      // Auto-select Dedicated Stage Mic in the recorder dropdown if not currently recording
+      const selAudio = document.getElementById('tv-rec-audio-source');
+      if (selAudio && !window.__zcTvRecordingActive && Array.from(selAudio.options).some(o => o.value === 'stage-mic')) {
+        selAudio.value = 'stage-mic';
+      }
+      showToast('🎙️ Dedicated Stage Mic Phone Connected! Camera operator voices will stay out of the recording.');
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && stageMicPc === pc) {
+        sendControlCamSignal({
+          type: 'stage-mic-ice',
+          targetRole: 'stage-mic',
+          viewerId: offlineControlViewerId,
+          candidate: ev.candidate
+        });
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer({ offerToReceiveAudio: true });
+      await pc.setLocalDescription(offer);
+      await sendControlCamSignal({
+        type: 'stage-mic-offer',
+        targetRole: 'stage-mic',
+        viewerId: offlineControlViewerId,
+        sdp: pc.localDescription
+      });
+    } catch (err) {
+      console.warn('[StageMic Offer Error]', err);
+    }
   }
 
   function updateCrewIncomingBarUI() {
@@ -2024,6 +2114,9 @@
             }
             renderSidebarCameraList();
             if (state.cameraDisplaySectionOpen) renderCameraDisplaySection();
+            if (msg.stageMic && (!stageMicPc || stageMicPc.connectionState === 'closed' || stageMicPc.connectionState === 'failed')) {
+              startStageMicReceiver();
+            }
           } else if (msg.type === 'talkback-request' && msg.slot) {
             if (state.talkbackActive && talkbackStream && typeof startTalkbackPeerForSlot === 'function') {
               startTalkbackPeerForSlot(String(msg.slot));
@@ -2058,6 +2151,23 @@
             }
           } else if (msg.type === 'cam-zoom' && msg.slot) {
             applyOfflineZoomToSlotTargets(String(msg.slot), msg.zoom);
+          } else if (msg.type === 'stage-mic-joined') {
+            startStageMicReceiver();
+          } else if (msg.type === 'stage-mic-left') {
+            stopStageMicReceiver();
+            showToast('🎙️ Stage Mic Phone disconnected');
+          } else if (msg.type === 'stage-mic-answer' && msg.sdp && stageMicPc) {
+            stageMicPc.setRemoteDescription(new RTCSessionDescription(msg.sdp)).then(() => {
+              const q = stageMicPendingIce.slice();
+              stageMicPendingIce = [];
+              q.forEach(c => stageMicPc && stageMicPc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}));
+            }).catch(() => {});
+          } else if (msg.type === 'stage-mic-ice' && msg.candidate && stageMicPc) {
+            if (stageMicPc.remoteDescription && stageMicPc.remoteDescription.type) {
+              stageMicPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+            } else {
+              stageMicPendingIce.push(msg.candidate);
+            }
           } else if (msg.type === 'cam-joined' && msg.cam) {
             const slot = String(msg.cam.slot);
             if (!state.offlineWirelessCams.some(c => String(c.slot) === slot)) {
@@ -9221,12 +9331,14 @@
 
     async function refreshAudioInputs() {
       if (!selAudio || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
-      const prevVal = selAudio.value || 'phone-auto';
+      const prevVal = selAudio.value || 'stage-mic';
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         const inputs = devices.filter(d => d.kind === 'audioinput');
         selAudio.innerHTML = '';
         const presets = [
+          { value: 'stage-mic', label: '🎙️ Dedicated Stage Mic Phone ONLY (/mic) — Exclusive Audio!' },
+          { value: 'stage-mic-and-mic', label: '🎙️ Stage Mic Phone + 💻 Laptop/Mixer (Mixed)' },
           { value: 'phone-auto', label: '📹 Phone Camera Mic (Auto-Follow Live Cam)' },
           { value: 'phone-and-mic', label: '📹 Phone Camera + 💻 Laptop/Mixer (Mixed)' },
           { value: 'default', label: '💻 Laptop Mic / USB Mixer Only' }
@@ -9318,7 +9430,14 @@
       if (selAudio) selAudio.disabled = isRecording;
     }
 
+    let activeRecAudioChoice = 'stage-mic';
+
     function findLivePhoneCameraAudioTrack() {
+      // Dedicated Stage Speaker Mic Phone mode: ONLY record the phone near the church speaker — 100% excludes camera operators!
+      if (activeRecAudioChoice === 'stage-mic' || activeRecAudioChoice === 'stage-mic-and-mic') {
+        const sTrack = stageMicStream && stageMicStream.getAudioTracks().find(t => t.readyState === 'live');
+        return sTrack || null;
+      }
       // Never record a phone whose operator is currently pressing the private Crew Intercom Mic button!
       const isCrewTalking = (slot) => crewMicPcs.has(String(slot)) || crewIncomingAudioEls.has(String(slot));
       // 1. Prefer whichever wireless phone camera is currently LIVE on TV (unless its operator is talking on intercom)
@@ -9477,8 +9596,8 @@
             keepGain.connect(recCompressor);
             keepOsc.start();
 
-            // 1. Always mix in direct Live TV screen audio (videos, YouTube, media shown on TV — zero intercom!)
-            if (tvTabAudioTracks.length > 0 && audioChoice !== 'none') {
+            // 1. Mix in direct Live TV screen audio ONLY when NOT in exclusive Dedicated Stage Mic Phone mode!
+            if (tvTabAudioTracks.length > 0 && audioChoice !== 'none' && audioChoice !== 'stage-mic') {
               try {
                 const tvAudioStream = new MediaStream(tvTabAudioTracks);
                 const tvNode = recAudioCtx.createMediaStreamSource(tvAudioStream);
@@ -9486,15 +9605,16 @@
               } catch (_) {}
             }
 
-            // 2. Mix in Phone Camera Service Audio (auto-follows live camera, strictly mutes during private Crew Intercom!)
-            if (audioChoice === 'phone-auto' || audioChoice === 'phone-and-mic') {
+            // 2. Mix in Dedicated Stage Mic Phone (mutes camera crew!) OR Phone Camera Service Audio
+            activeRecAudioChoice = audioChoice;
+            if (audioChoice === 'stage-mic' || audioChoice === 'stage-mic-and-mic' || audioChoice === 'phone-auto' || audioChoice === 'phone-and-mic') {
               syncPhoneCameraAudioIntoMixer();
             }
 
             // 3. Mix in Laptop / Church USB Mixer Mic (auto-mutes whenever Director Talkback Mic is active!)
-            if (audioChoice === 'phone-and-mic' || (audioChoice !== 'none' && audioChoice !== 'phone-auto')) {
+            if (audioChoice === 'phone-and-mic' || audioChoice === 'stage-mic-and-mic' || (audioChoice !== 'none' && audioChoice !== 'phone-auto' && audioChoice !== 'stage-mic')) {
               try {
-                const audioConstraints = (audioChoice === 'default' || audioChoice === 'phone-and-mic')
+                const audioConstraints = (audioChoice === 'default' || audioChoice === 'phone-and-mic' || audioChoice === 'stage-mic-and-mic')
                   ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
                   : { deviceId: { exact: audioChoice }, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
                 captureAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
@@ -9513,9 +9633,13 @@
             if (mixedAudioTracks.length && audioChoice !== 'none') {
               mixedAudioTracks.forEach(t => tracks.push(t));
               audioIncluded = true;
-              audioSummary = audioChoice === 'phone-and-mic'
-                ? ' + TV, Phone Cam & Mixer'
-                : (audioChoice === 'phone-auto' ? ' + TV & Phone Cam Audio' : ' + TV & Mic/Mixer');
+              audioSummary = audioChoice === 'stage-mic'
+                ? ' + Dedicated Stage Mic Phone'
+                : (audioChoice === 'stage-mic-and-mic'
+                  ? ' + Stage Mic Phone & Mixer'
+                  : (audioChoice === 'phone-and-mic'
+                    ? ' + TV, Phone Cam & Mixer'
+                    : (audioChoice === 'phone-auto' ? ' + TV & Phone Cam Audio' : ' + TV & Mic/Mixer')));
             }
           } catch (_) {
             showToast('ℹ️ Could not initialize audio mixer — recording video only.');
@@ -9523,19 +9647,46 @@
         }
 
         const combinedStream = new MediaStream(tracks);
+        // Prefer native MP4 with H.264 (avc1) + AAC (mp4a.40.2) for instant iOS Photos & mobile compatibility;
+        // fall back to WebM (which main.js automatically transcodes to H.264/AAC/yuv420p .mp4 on stop!)
         const candidates = audioIncluded
-          ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
-          : ['video/webm;codecs=vp8', 'video/webm;codecs=h264', 'video/webm;codecs=vp9', 'video/webm'];
+          ? [
+              'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+              'video/mp4;codecs=avc1.4d401f,mp4a.40.2',
+              'video/mp4;codecs=avc1.640028,mp4a.40.2',
+              'video/mp4;codecs=avc1,mp4a.40.2',
+              'video/mp4',
+              'video/webm;codecs=h264,opus',
+              'video/webm;codecs=vp8,opus',
+              'video/webm;codecs=vp9,opus',
+              'video/webm'
+            ]
+          : [
+              'video/mp4;codecs=avc1.42E01E',
+              'video/mp4;codecs=avc1.4d401f',
+              'video/mp4;codecs=avc1',
+              'video/mp4',
+              'video/webm;codecs=h264',
+              'video/webm;codecs=vp8',
+              'video/webm;codecs=vp9',
+              'video/webm'
+            ];
         const chosenMime = candidates.find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
+        const isNativeMp4 = /^video\/mp4/i.test(chosenMime);
 
         const svcTitle = (document.getElementById('service-title-input')?.value || 'ZionCast-Service').trim();
-        const started = await window.zionApi.tvRecStart({ prefix: svcTitle || 'ZionCast-Service', ext: 'webm' });
+        const started = await window.zionApi.tvRecStart({
+          prefix: svcTitle || 'ZionCast-Service',
+          ext: isNativeMp4 ? 'mp4' : 'webm',
+          mimeType: chosenMime,
+          hasAudio: audioIncluded
+        });
         if (!started || !started.ok) {
           cleanupStreams();
           showToast(`⚠️ Could not create recording file: ${started && started.error ? started.error : 'Disk error'}`);
           return;
         }
-        currentFileName = started.fileName || 'ZionCast-Service.webm';
+        currentFileName = started.fileName || (isNativeMp4 ? 'ZionCast-Service.mp4' : 'ZionCast-Service.webm');
         if (fileLabel) fileLabel.textContent = currentFileName;
         if (sizeEl) sizeEl.textContent = '0.0 MB saved';
 
@@ -9571,6 +9722,7 @@
 
         isRecording = true;
         window.__zcTvRecordingActive = true;
+        window.__zcTvRecordingNeedsCamAudio = (audioChoice === 'phone-auto' || audioChoice === 'phone-and-mic');
         window.__zcTvRecordingPaused = false;
         syncControlWcamPeersForLiveState();
         isPaused = false;
@@ -9626,6 +9778,9 @@
       await chunkWriteChain;
       cleanupStreams();
 
+      if (fileLabel) {
+        fileLabel.textContent = 'Finalizing iOS-compatible MP4 (H.264/AAC)...';
+      }
       let saved = null;
       if (window.zionApi && window.zionApi.tvRecStop) {
         saved = await window.zionApi.tvRecStop();
@@ -9640,16 +9795,47 @@
       syncRemoteStatus();
       await refreshRecentRecordings();
       if (saved && saved.ok && saved.fileName) {
-        showToast(`✅ Service Recording Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
+        const tag = saved.transcoded ? ' (Converted to MP4)' : (saved.remuxed ? ' (MP4 iOS-Ready)' : '');
+        showToast(`✅ Service Recording Saved${tag}: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
       }
     }
 
     btnOpenModal.addEventListener('click', () => {
       modal.classList.add('open');
+      ensureControlOfflineWcamSse();
+      updateStageMicStatusUI();
       refreshAudioInputs();
       refreshRecentRecordings();
       syncRecUI();
     });
+    const btnStageMicQr = document.getElementById('btn-tv-rec-stage-mic-qr');
+    const stageMicQrBox = document.getElementById('tv-rec-stage-mic-qr-box');
+    const stageMicQrImg = document.getElementById('tv-rec-stage-mic-qr-img');
+    const stageMicUrlEl = document.getElementById('tv-rec-stage-mic-url');
+    if (btnStageMicQr && stageMicQrBox) {
+      btnStageMicQr.addEventListener('click', async () => {
+        ensureControlOfflineWcamSse();
+        const isOpen = stageMicQrBox.style.display === 'flex';
+        if (isOpen) {
+          stageMicQrBox.style.display = 'none';
+          return;
+        }
+        stageMicQrBox.style.display = 'flex';
+        try {
+          const info = (window.zionApi && window.zionApi.getRemoteInfo) ? await window.zionApi.getRemoteInfo() : state.wcamServerInfo;
+          const ip = (info && info.ip) ? info.ip : '127.0.0.1';
+          const httpsPort = (info && info.httpsPort) ? info.httpsPort : 3443;
+          const micUrl = `https://${ip}:${httpsPort}/mic`;
+          if (stageMicUrlEl) stageMicUrlEl.textContent = micUrl;
+          if (stageMicQrImg && window.zionApi && window.zionApi.generateQrDataUrl) {
+            const qrRes = await window.zionApi.generateQrDataUrl(micUrl);
+            if (qrRes && qrRes.ok && qrRes.dataUrl) {
+              stageMicQrImg.src = qrRes.dataUrl;
+            }
+          }
+        } catch (_) {}
+      });
+    }
     if (btnStart) btnStart.addEventListener('click', startRecording);
     if (btnStop) btnStop.addEventListener('click', stopRecording);
     if (btnPause) {
