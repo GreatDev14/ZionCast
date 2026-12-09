@@ -1024,6 +1024,36 @@ class RemoteServer {
       return;
     }
 
+    // 6b. App Icons & PWA Manifest for "Add to Home Screen" on Android & iPhone
+    if (url.pathname === '/icon.png' || url.pathname === '/apple-touch-icon.png' || url.pathname === '/favicon.ico') {
+      try {
+        const iconPath = path.join(__dirname, 'assets', 'icon.png');
+        const iconBuf = fs.readFileSync(iconPath);
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+        res.end(iconBuf);
+      } catch (_) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not Found');
+      }
+      return;
+    }
+
+    if (url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json') {
+      res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({
+        name: 'ZionCast Mobile Control',
+        short_name: 'ZionCast',
+        start_url: '/remote',
+        display: 'standalone',
+        background_color: '#0a0e17',
+        theme_color: '#0a0e17',
+        icons: [
+          { src: '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }
+        ]
+      }));
+      return;
+    }
+
     // 7. Default: Serve Mobile Remote Web App
     if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/remote') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1044,6 +1074,10 @@ class RemoteServer {
   <meta name="theme-color" content="#0a0e17">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ZionCast">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <title>ZionCast Mobile Control</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700;800;900&display=swap" rel="stylesheet">
@@ -4074,6 +4108,11 @@ renderCamerasUI(state);
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#070b12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ZionCast Stage">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <title>ZionCast - Preacher & Choir Stage Display</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -4428,6 +4467,12 @@ renderCamerasUI(state);
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#070b12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ZionCast Cam">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <title>ZionCast Wi-Fi Phone Camera</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
