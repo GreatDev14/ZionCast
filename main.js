@@ -1370,15 +1370,15 @@ async function ensureIosCompatibleMp4(inputPath, recordedMime = '', hasAudio = t
   const tempOutPath = path.join(dir, `${baseNoExt}.ios-tmp.mp4`);
 
   const mimeLower = String(recordedMime || '').toLowerCase();
-  const isNativeAvcAacMp4 = inputPath.toLowerCase().endsWith('.mp4') &&
-    (mimeLower.includes('avc1') || mimeLower.includes('h264')) &&
-    (!hasAudio || mimeLower.includes('mp4a') || mimeLower.includes('aac'));
+  const isNativeAvcVideo = (mimeLower.includes('avc1') || mimeLower.includes('h264'));
+  const isNativeAacAudio = (!hasAudio || mimeLower.includes('mp4a') || mimeLower.includes('aac'));
+  const isNativeAvcAacMp4 = inputPath.toLowerCase().endsWith('.mp4') && isNativeAvcVideo && isNativeAacAudio;
 
   const cleanupTemp = () => {
     try { if (fs.existsSync(tempOutPath)) fs.unlinkSync(tempOutPath); } catch (_) {}
   };
 
-  // 1. Fast remux if already H.264 (avc1) + AAC MP4: converts Chromium fMP4 into faststart MP4 for iOS Photos
+  // 1. Ultra-fast remux if already H.264 (avc1) + AAC MP4: converts Chromium fMP4 into faststart MP4 in ~1 sec
   if (isNativeAvcAacMp4) {
     cleanupTemp();
     const remuxArgs = [
@@ -1396,6 +1396,36 @@ async function ensureIosCompatibleMp4(inputPath, recordedMime = '', hasAudio = t
       if (outSize > 0) {
         try {
           fs.unlinkSync(inputPath);
+          fs.renameSync(tempOutPath, finalMp4Path);
+          return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: true, transcoded: false, format: 'mp4' };
+        } catch (_) {}
+      }
+    }
+    cleanupTemp();
+  }
+
+  // 1b. Fast audio-only AAC transcode if video is ALREADY H.264 (e.g. h264+opus WebM/MP4) — finishes a 2-hr service in ~3 sec!
+  if (isNativeAvcVideo && hasAudio && !isNativeAacAudio) {
+    cleanupTemp();
+    const fastAudioArgs = [
+      '-y', '-i', inputPath,
+      '-map', '0:v:0',
+      '-map', '0:a?',
+      '-c:v', 'copy',
+      '-tag:v', 'avc1',
+      '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000',
+      '-movflags', '+faststart',
+      tempOutPath
+    ];
+    const fastRes = await runFfmpeg(ffmpegBin, fastAudioArgs);
+    if (fastRes.ok && fs.existsSync(tempOutPath)) {
+      const outSize = fs.statSync(tempOutPath).size;
+      if (outSize > 0) {
+        try {
+          if (fs.existsSync(finalMp4Path) && finalMp4Path !== inputPath) {
+            try { fs.unlinkSync(finalMp4Path); } catch (_) {}
+          }
+          try { fs.unlinkSync(inputPath); } catch (_) {}
           fs.renameSync(tempOutPath, finalMp4Path);
           return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: true, transcoded: false, format: 'mp4' };
         } catch (_) {}

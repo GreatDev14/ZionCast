@@ -6488,6 +6488,14 @@ renderCamerasUI(state);
           setTimeout(startStageMic, 150);
         }
       });
+      document.addEventListener('visibilitychange', function() {
+        if (!document.hidden && isLive) {
+          requestWakeLock();
+          if (audioCtx && audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(function() {});
+          }
+        }
+      });
       window.addEventListener('beforeunload', function() {
         if (isLive) sendSignal({ type: 'stage-mic-bye', pubId: pubId });
       });

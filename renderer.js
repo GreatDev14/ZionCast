@@ -9533,10 +9533,10 @@
 
         const mediaSrcType = src.mediaSource || 'tab';
         const audioChoice = selAudio ? selAudio.value : 'phone-auto';
-        // Capture BOTH Live TV video AND direct Live TV audio (videos, YouTube, media playing on TV!)
+        // Capture Live TV video (and only capture Live TV tab audio when NOT in exclusive Stage Mic Phone mode)
         try {
           captureVideoStream = await navigator.mediaDevices.getUserMedia({
-            audio: (mediaSrcType === 'tab' && audioChoice !== 'none') ? {
+            audio: (mediaSrcType === 'tab' && audioChoice !== 'none' && audioChoice !== 'stage-mic') ? {
               mandatory: {
                 chromeMediaSource: 'tab',
                 chromeMediaSourceId: src.sourceId
