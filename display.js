@@ -1410,10 +1410,21 @@
         youtubeLayer.style.pointerEvents = showLyricsNow ? 'none' : 'auto';
         const muteParam = state.youtubeMuted ? 1 : 0;
         const embedPort = state.remotePort || window.__zcPort || 3000;
-        const targetUrl = `http://127.0.0.1:${embedPort}/embed?v=${encodeURIComponent(state.youtubeVideoId)}&autoplay=1&mute=${muteParam}`;
-        if (youtubeIframe.dataset.loadedUrl !== targetUrl) {
+        const targetUrl = `http://127.0.0.1:${embedPort}/embed?v=${encodeURIComponent(state.youtubeVideoId)}&autoplay=1&mute=${muteParam}&vq=hd1080`;
+        const loadedVid = youtubeIframe.dataset.loadedVid || '';
+        if (loadedVid !== String(state.youtubeVideoId)) {
+          youtubeIframe.dataset.loadedVid = String(state.youtubeVideoId);
           youtubeIframe.dataset.loadedUrl = targetUrl;
+          youtubeIframe.dataset.lastMuted = String(muteParam);
           youtubeIframe.src = targetUrl;
+        } else if (youtubeIframe.dataset.lastMuted !== String(muteParam)) {
+          // Toggle mute via YouTube API postMessage instead of reloading the entire iframe!
+          youtubeIframe.dataset.lastMuted = String(muteParam);
+          try {
+            if (youtubeIframe.contentWindow) {
+              youtubeIframe.contentWindow.postMessage({ type: 'yt-mute', muted: !!state.youtubeMuted }, '*');
+            }
+          } catch (_) {}
         }
       }
     } else {
@@ -1425,6 +1436,8 @@
           if (state.backgroundType !== 'youtube') {
             youtubeLayer.style.display = 'none';
             youtubeIframe.dataset.loadedUrl = '';
+            youtubeIframe.dataset.loadedVid = '';
+            youtubeIframe.dataset.lastMuted = '';
             youtubeIframe.src = 'about:blank';
           }
         }, 350);

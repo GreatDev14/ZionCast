@@ -4020,12 +4020,12 @@ renderCamerasUI(state);
     };
   }
 
-  getEmbedHtml(vid, autoplay = '1', mute = '0', quality = 'hd720', loop = '0') {
+  getEmbedHtml(vid, autoplay = '1', mute = '0', quality = 'hd1080', loop = '0') {
     const safe = String(vid).replace(/[^A-Za-z0-9_-]/g, '');
     const autoPlayParam = autoplay === '0' ? 0 : 1;
     const muteParam = mute === '1' ? 1 : 0;
     const loopParam = loop === '1' ? `&loop=1&playlist=${safe}` : '';
-    const vqParam = quality || 'hd720';
+    const vqParam = quality || 'hd1080';
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4040,7 +4040,7 @@ renderCamerasUI(state);
 <body>
   <iframe
     id="yt-embed-player"
-    src="https://www.youtube-nocookie.com/embed/${safe}?autoplay=${autoPlayParam}&mute=${muteParam}${loopParam}&controls=1&rel=0&playsinline=1&modestbranding=1&enablejsapi=1&vq=${vqParam}"
+    src="https://www.youtube-nocookie.com/embed/${safe}?autoplay=${autoPlayParam}&mute=${muteParam}${loopParam}&controls=1&rel=0&playsinline=1&modestbranding=1&iv_load_policy=3&enablejsapi=1&vq=${vqParam}"
     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
     referrerpolicy="strict-origin-when-cross-origin"
     allowfullscreen></iframe>
@@ -4050,10 +4050,23 @@ renderCamerasUI(state);
     let userPaused = false;
     let lastCurrentTime = 0;
     let lastDuration = 0;
+    let bufferWatchdog = null;
     const sendCmd = (func, args) => {
       try {
         iframe.contentWindow.postMessage(JSON.stringify({ event: 'command', func, args: args || [] }), '*');
       } catch (_) {}
+    };
+    const requestBestQuality = () => {
+      if ('${vqParam}' === 'small') {
+        sendCmd('setPlaybackQuality', ['small']);
+      } else {
+        // Request crisp HD (720p–1080p) so YouTube embed doesn't stay stuck on blurry 360p/480p
+        sendCmd('setPlaybackQualityRange', ['hd720', '${vqParam}']);
+        sendCmd('setPlaybackQuality', ['${vqParam}']);
+      }
+    };
+    const clearBufferWatchdog = () => {
+      if (bufferWatchdog) { clearTimeout(bufferWatchdog); bufferWatchdog = null; }
     };
     const subscribeListening = () => {
       try {
@@ -4063,6 +4076,7 @@ renderCamerasUI(state);
     iframe.addEventListener('load', () => {
       subscribeListening();
       setTimeout(subscribeListening, 700);
+      setTimeout(requestBestQuality, 1000);
       if (desiredVol !== null) {
         setTimeout(() => sendCmd('setVolume', [desiredVol]), 600);
         setTimeout(() => sendCmd('setVolume', [desiredVol]), 1400);
@@ -4072,6 +4086,10 @@ renderCamerasUI(state);
       try {
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
         if (!data) return;
+        if (data.type === 'yt-mute') {
+          sendCmd(data.muted ? 'mute' : 'unMute', []);
+          return;
+        }
         if (data.type === 'yt-volume' && typeof data.volume === 'number') {
           desiredVol = Math.max(0, Math.min(100, Math.round(data.volume)));
           sendCmd('setVolume', [desiredVol]);
@@ -4079,6 +4097,7 @@ renderCamerasUI(state);
         }
         if (data.type === 'yt-pause') {
           userPaused = true;
+          clearBufferWatchdog();
           sendCmd('pauseVideo', []);
           return;
         }
@@ -4109,6 +4128,7 @@ renderCamerasUI(state);
             desiredVol = Math.max(0, Math.min(100, Math.round(data.volume)));
           }
           sendCmd('loadVideoById', [{ videoId: cleanVid, suggestedQuality: '${vqParam}' }]);
+          setTimeout(requestBestQuality, 800);
           if (desiredVol !== null) {
             setTimeout(() => sendCmd('setVolume', [desiredVol]), 250);
           }
@@ -4116,6 +4136,7 @@ renderCamerasUI(state);
         }
         if (data.type === 'yt-stop') {
           userPaused = true;
+          clearBufferWatchdog();
           sendCmd('stopVideo', []);
           return;
         }
@@ -4133,19 +4154,34 @@ renderCamerasUI(state);
         }
         if (data.event === 'onReady') {
           if (desiredVol !== null) sendCmd('setVolume', [desiredVol]);
-          if ('${vqParam}' === 'small') sendCmd('setPlaybackQuality', ['small']);
+          requestBestQuality();
+          if (${autoPlayParam} && !userPaused) {
+            sendCmd('playVideo', []);
+          }
         }
         if (data.event === 'onError' && window.parent && window.parent !== window) {
           window.parent.postMessage({ type: 'yt-error', code: data.info }, '*');
         }
         if (data.event === 'onStateChange') {
-          if (data.info === 1 && window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: 'yt-playing' }, '*');
+          if (data.info === 1) {
+            clearBufferWatchdog();
+            requestBestQuality();
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: 'yt-playing' }, '*');
+            }
+          } else if (data.info === 3 && ${autoPlayParam} && !userPaused) {
+            // Buffering watchdog: if YouTube stalls on a spinner for 8s, gently nudge playback
+            clearBufferWatchdog();
+            bufferWatchdog = setTimeout(() => {
+              if (!userPaused) sendCmd('playVideo', []);
+            }, 8000);
           } else if (data.info === 0 && !userPaused && ${loop === '1' ? 'true' : 'false'}) {
+            clearBufferWatchdog();
             sendCmd('seekTo', [0, true]);
             sendCmd('playVideo', []);
           } else if (data.info === 2 && ${autoPlayParam} && !userPaused) {
-            setTimeout(() => { if (!userPaused) sendCmd('playVideo', []); }, 2000);
+            // Quickly recover from unintended YouTube pauses (e.g. focus loss / idle prompt)
+            setTimeout(() => { if (!userPaused) sendCmd('playVideo', []); }, 350);
           }
         }
       } catch (_) {}
