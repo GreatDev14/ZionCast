@@ -486,6 +486,7 @@
     if (!el) return;
     el.style.zIndex = targetZIndex || '3';
     el.style.pointerEvents = 'none';
+    el.style.transition = state.cameraFade === false ? 'none' : '';
     const wasHidden = el.style.display === 'none' || !el.style.display;
     if (wasHidden) {
       el.style.opacity = '0';
@@ -841,7 +842,7 @@
         }
         if (oldWcamStop) stopOfflineWirelessCamFeed();
         if (oldClearVdo) clearVdoNinjaCamFeed(state.prewarmWcamUrl || '');
-      }, 320);
+      }, state.cameraFade === false ? 30 : 320);
     });
   }
 

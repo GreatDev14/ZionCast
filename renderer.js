@@ -3864,6 +3864,7 @@
       cameraMode: state.cameraMode,
       cameraDeviceId: state.cameraDeviceId,
       cameraDeviceLabel: state.cameraDeviceLabel || '',
+      cameraFade: state.cameraFade !== false,
       wirelessCamViewUrl: state.wirelessCamViewUrl || '',
       prewarmCamDeviceId: (() => {
         if (!state.cameraDisplaySectionOpen) return '';
@@ -10969,6 +10970,23 @@
     const btnCamViewClose = document.getElementById('btn-cam-view-close');
     if (btnCamViewClose) {
       btnCamViewClose.addEventListener('click', closeCameraDisplaySection);
+    }
+
+    const btnCamFade = document.getElementById('btn-cam-fade-toggle');
+    if (btnCamFade) {
+      state.cameraFade = localStorage.getItem('zioncast_cam_fade') !== '0';
+      const paintFade = () => {
+        const b = document.getElementById('cam-fade-tb-badge');
+        if (b) { b.textContent = state.cameraFade ? 'ON' : 'OFF'; b.classList.toggle('off', !state.cameraFade); }
+      };
+      paintFade();
+      btnCamFade.addEventListener('click', () => {
+        state.cameraFade = !state.cameraFade;
+        localStorage.setItem('zioncast_cam_fade', state.cameraFade ? '1' : '0');
+        paintFade();
+        broadcastDisplayState();
+        showToast(state.cameraFade ? 'Camera fade ON' : 'Camera fade OFF (instant cut)');
+      });
     }
 
     const btnCamViewRefresh = document.getElementById('btn-cam-view-refresh');
