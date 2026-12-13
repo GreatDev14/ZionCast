@@ -39,6 +39,7 @@
       "styles.css",
       "renderer.js",
       "display.js",
+      "lyrics-animation.js",
       "camera-stabilizer.js",
       "worship-motion-engine.js",
       "bible-search-engine.js",

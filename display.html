@@ -50,6 +50,11 @@
     <div id="display-body" class="display-body-text"></div>
   </div>
 
+  <!-- Independent animated lyric layer; the existing presentation text remains unchanged. -->
+  <div id="display-animated-lyrics" class="animated-lyrics-overlay" aria-live="polite">
+    <div class="animated-lyrics-text"></div>
+  </div>
+
   <!-- 5a. Live Camera Broadcast Watermark Overlay (Default ZionCast; deeply customizable or clearable) -->
   <div id="display-camera-watermark" class="display-camera-watermark pos-bottom-right size-medium style-glass layout-row shape-rounded" aria-hidden="true">
     <img id="display-watermark-logo" class="watermark-logo" src="assets/icon.png" alt="">
@@ -96,6 +101,7 @@
 
   <script src="camera-stabilizer.js"></script>
   <script src="worship-motion-engine.js"></script>
+  <script src="lyrics-animation.js"></script>
   <script src="display.js"></script>
 </body>
 </html>

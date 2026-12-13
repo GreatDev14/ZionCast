@@ -15,6 +15,9 @@
     activeSlideIndex: 0,    // Currently broadcasting slide index
     previewItem: null,      // Currently previewed item in operator preview monitor
     previewSlideIndex: 0,   // Currently previewed slide index
+    presentationMode: 'normal',
+    lyricsAnimation: window.ZionLyricsAnimation.defaults(),
+    savedLyricsPresets: [],
 
     // Display & Styling State (synchronized with Display 2)
     displayOpen: false,
@@ -138,6 +141,7 @@
       return url;
     }
     const normalized = url.replace(/\\/g, '/');
+    if (!normalized.startsWith('/') && !/^[a-zA-Z]:\//.test(normalized)) return normalized;
     const encoded = normalized
       .split('/')
       .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg)) ? seg : encodeURIComponent(seg))
@@ -589,7 +593,10 @@
         countdownSize: countdownSize || 'compact',
         activeItemId: state.activeItem ? state.activeItem.id : null,
         activeItemSource: state.activeItemSource,
-        activeSlideIndex: state.activeSlideIndex
+        activeSlideIndex: state.activeSlideIndex,
+        presentationMode: state.presentationMode,
+        lyricsAnimation: state.lyricsAnimation,
+        savedLyricsPresets: state.savedLyricsPresets
       }
     };
 
@@ -798,6 +805,21 @@
             btnToggleTvClock.style.background = 'rgba(16, 185, 129, 0.14)';
           }
         }
+        if (s.presentationMode === 'animated' || s.presentationMode === 'normal') {
+          state.presentationMode = s.presentationMode;
+        }
+        if (s.lyricsAnimation) {
+          state.lyricsAnimation = window.ZionLyricsAnimation.normalize(s.lyricsAnimation);
+        }
+        if (Array.isArray(s.savedLyricsPresets)) {
+          state.savedLyricsPresets = s.savedLyricsPresets
+            .filter((preset) => preset && typeof preset.name === 'string' && preset.name.trim())
+            .map((preset) => ({
+              id: String(preset.id || `custom-${Date.now()}`),
+              name: preset.name.trim().slice(0, 40),
+              config: window.ZionLyricsAnimation.normalize(preset.config)
+            }));
+        }
       }
     }
   }
@@ -812,6 +834,7 @@
 
     // 2. Load stored library & all settings from native disk / localStorage
     await loadAllPersistedData();
+    initLyricsStudio();
     // Flush initial state to disk so database file is guaranteed to exist
     persistAllData().catch(console.warn);
 
@@ -3839,6 +3862,8 @@
         title: state.activeItem.title,
         type: state.activeItem.type || state.activeItemSource || ''
       } : null,
+      presentationMode: state.presentationMode,
+      lyricsAnimation: state.lyricsAnimation,
       blackout: state.blackout,
       clearText: state.clearText,
       themeOnly: state.themeOnly,
@@ -7382,7 +7407,9 @@
       cameraWatermarkEnabled: !!state.cameraWatermarkEnabled,
       fontSize: state.fontSize || 44,
       textAlign: state.textAlign || 'center',
-      backgroundId: state.backgroundId || 'celestial-clouds'
+      backgroundId: state.backgroundId || 'celestial-clouds',
+      presentationMode: state.presentationMode,
+      lyricsAnimation: state.lyricsAnimation
     };
 
     if (includeLibrary) {
@@ -7975,6 +8002,258 @@
   // =========================================================================
   // 11e. PREACHER & CHOIR STAGE DISPLAY / CONFIDENCE MONITOR
   // =========================================================================
+  function getCurrentLyricsText() {
+    const slide = state.activeItem && Array.isArray(state.activeItem.slides)
+      ? state.activeItem.slides[state.activeSlideIndex]
+      : null;
+    if (!slide) return 'Select a song or slide to preview animated lyrics.';
+    if (slide.isDualComparison && slide.dualPrimary && slide.dualSecondary) {
+      return `${slide.dualPrimary.label || 'PRIMARY'}\n${slide.dualPrimary.text || ''}\n\n${slide.dualSecondary.label || 'SECONDARY'}\n${slide.dualSecondary.text || ''}`;
+    }
+    return String(slide.body || '');
+  }
+
+  function initLyricsStudio() {
+    const modal = document.getElementById('modal-lyrics-studio');
+    const preview = document.getElementById('lyrics-preview-overlay');
+    const previewText = document.getElementById('lyrics-preview-text');
+    const presetSelect = document.getElementById('lyrics-preset-select');
+    const presetName = document.getElementById('lyrics-preset-name');
+    const modeButton = document.getElementById('btn-lyrics-display-mode');
+    if (!modal || !preview || !previewText || !presetSelect) return;
+
+    const controlIds = [
+      'lyrics-font-family', 'lyrics-font-size', 'lyrics-font-color',
+      'lyrics-text-align', 'lyrics-letter-spacing', 'lyrics-line-spacing',
+      'lyrics-bold', 'lyrics-italic', 'lyrics-shadow', 'lyrics-outline-width',
+      'lyrics-outline-color', 'lyrics-background-box', 'lyrics-background-color',
+      'lyrics-background-opacity', 'lyrics-position', 'lyrics-horizontal',
+      'lyrics-vertical', 'lyrics-animation', 'lyrics-speed', 'lyrics-duration'
+    ];
+
+    const setRangeOutput = (id, value) => {
+      const output = document.getElementById(`${id}-value`);
+      if (!output) return;
+      const labels = {
+        'lyrics-font-size': `${value} px`,
+        'lyrics-letter-spacing': `${value} px`,
+        'lyrics-line-spacing': Number(value).toFixed(1),
+        'lyrics-outline-width': `${value} px`,
+        'lyrics-background-opacity': `${value}%`,
+        'lyrics-horizontal': `${value}%`,
+        'lyrics-vertical': `${value}%`,
+        'lyrics-speed': String(value),
+        'lyrics-duration': `${Number(value).toFixed(2)} s`
+      };
+      output.textContent = labels[id] || String(value);
+    };
+
+    const readConfig = () => window.ZionLyricsAnimation.normalize({
+      fontFamily: document.getElementById('lyrics-font-family').value,
+      fontSize: Number(document.getElementById('lyrics-font-size').value),
+      fontColor: document.getElementById('lyrics-font-color').value,
+      textAlign: document.getElementById('lyrics-text-align').value,
+      letterSpacing: Number(document.getElementById('lyrics-letter-spacing').value),
+      lineSpacing: Number(document.getElementById('lyrics-line-spacing').value),
+      bold: document.getElementById('lyrics-bold').checked,
+      italic: document.getElementById('lyrics-italic').checked,
+      shadow: document.getElementById('lyrics-shadow').checked,
+      outlineWidth: Number(document.getElementById('lyrics-outline-width').value),
+      outlineColor: document.getElementById('lyrics-outline-color').value,
+      backgroundBox: document.getElementById('lyrics-background-box').checked,
+      backgroundColor: document.getElementById('lyrics-background-color').value,
+      backgroundOpacity: Number(document.getElementById('lyrics-background-opacity').value) / 100,
+      position: document.getElementById('lyrics-position').value,
+      horizontal: Number(document.getElementById('lyrics-horizontal').value),
+      vertical: Number(document.getElementById('lyrics-vertical').value),
+      animation: document.getElementById('lyrics-animation').value,
+      speed: Number(document.getElementById('lyrics-speed').value),
+      duration: Number(document.getElementById('lyrics-duration').value)
+    });
+
+    const fillControls = (config) => {
+      const normalized = window.ZionLyricsAnimation.normalize(config);
+      document.getElementById('lyrics-font-family').value = normalized.fontFamily;
+      document.getElementById('lyrics-font-size').value = normalized.fontSize;
+      document.getElementById('lyrics-font-color').value = normalized.fontColor;
+      document.getElementById('lyrics-text-align').value = normalized.textAlign;
+      document.getElementById('lyrics-letter-spacing').value = normalized.letterSpacing;
+      document.getElementById('lyrics-line-spacing').value = normalized.lineSpacing;
+      document.getElementById('lyrics-bold').checked = normalized.bold;
+      document.getElementById('lyrics-italic').checked = normalized.italic;
+      document.getElementById('lyrics-shadow').checked = normalized.shadow;
+      document.getElementById('lyrics-outline-width').value = normalized.outlineWidth;
+      document.getElementById('lyrics-outline-color').value = normalized.outlineColor;
+      document.getElementById('lyrics-background-box').checked = normalized.backgroundBox;
+      document.getElementById('lyrics-background-color').value = normalized.backgroundColor;
+      document.getElementById('lyrics-background-opacity').value = Math.round(normalized.backgroundOpacity * 100);
+      document.getElementById('lyrics-position').value = normalized.position;
+      document.getElementById('lyrics-horizontal').value = normalized.horizontal;
+      document.getElementById('lyrics-vertical').value = normalized.vertical;
+      document.getElementById('lyrics-animation').value = normalized.animation;
+      document.getElementById('lyrics-speed').value = normalized.speed;
+      document.getElementById('lyrics-duration').value = normalized.duration;
+      controlIds.forEach((id) => {
+        const element = document.getElementById(id);
+        if (element && element.type === 'range') setRangeOutput(id, element.value);
+      });
+      const customPosition = normalized.position === 'custom';
+      document.getElementById('lyrics-horizontal').disabled = !customPosition;
+      document.getElementById('lyrics-vertical').disabled = !customPosition;
+    };
+
+    const refreshPresetList = () => {
+      presetSelect.innerHTML = '';
+      const currentOption = document.createElement('option');
+      currentOption.value = 'current';
+      currentOption.textContent = 'Current Settings';
+      presetSelect.appendChild(currentOption);
+      window.ZionLyricsAnimation.presets().forEach((preset) => {
+        const option = document.createElement('option');
+        option.value = `default:${preset.id}`;
+        option.textContent = preset.name;
+        presetSelect.appendChild(option);
+      });
+      state.savedLyricsPresets.forEach((preset) => {
+        const option = document.createElement('option');
+        option.value = `custom:${preset.id}`;
+        option.textContent = `${preset.name} (Custom)`;
+        presetSelect.appendChild(option);
+      });
+    };
+
+    const updatePreview = (text = getCurrentLyricsText()) => {
+      window.ZionLyricsAnimation.render(preview, text, readConfig());
+    };
+
+    const openStudio = () => {
+      fillControls(state.lyricsAnimation);
+      refreshPresetList();
+      presetSelect.value = 'current';
+      const activeDefault = window.ZionLyricsAnimation.presets()
+        .find((preset) => JSON.stringify(preset.config) === JSON.stringify(state.lyricsAnimation));
+      const activeCustom = state.savedLyricsPresets.find((preset) =>
+        JSON.stringify(window.ZionLyricsAnimation.normalize(preset.config)) === JSON.stringify(state.lyricsAnimation));
+      if (activeDefault) presetSelect.value = `default:${activeDefault.id}`;
+      else if (activeCustom) presetSelect.value = `custom:${activeCustom.id}`;
+      modal.classList.add('open');
+      updatePreview();
+    };
+
+    const updateModeButton = () => {
+      if (modeButton) {
+        modeButton.textContent = state.presentationMode === 'animated' ? 'Lyrics: Animated' : 'Lyrics: Normal';
+        modeButton.classList.toggle('is-animated', state.presentationMode === 'animated');
+        modeButton.title = state.presentationMode === 'animated'
+          ? 'Animated Lyrics Display is active; click to return to Normal Display'
+          : 'Normal Display is active; click to enable Animated Lyrics Display';
+      }
+    };
+
+    const setPresentationMode = (mode) => {
+      state.presentationMode = mode === 'animated' ? 'animated' : 'normal';
+      updateModeButton();
+      broadcastDisplayState();
+      triggerAutoSave();
+    };
+
+    refreshPresetList();
+    fillControls(state.lyricsAnimation);
+    if (modeButton) {
+      modeButton.addEventListener('click', () => {
+        setPresentationMode(state.presentationMode === 'animated' ? 'normal' : 'animated');
+      });
+    }
+    const openButton = document.getElementById('btn-open-lyrics-studio');
+    if (openButton) openButton.addEventListener('click', openStudio);
+
+    controlIds.forEach((id) => {
+      const element = document.getElementById(id);
+      if (!element) return;
+      const onChange = () => {
+        const config = readConfig();
+        if (element.type === 'range') setRangeOutput(id, element.value);
+        const customPosition = config.position === 'custom';
+        document.getElementById('lyrics-horizontal').disabled = !customPosition;
+        document.getElementById('lyrics-vertical').disabled = !customPosition;
+        presetSelect.value = 'current';
+        updatePreview();
+      };
+      element.addEventListener('input', onChange);
+      element.addEventListener('change', onChange);
+    });
+
+    presetSelect.addEventListener('change', () => {
+      const [type, id] = presetSelect.value.split(':');
+      const preset = type === 'default'
+        ? window.ZionLyricsAnimation.presets().find((item) => item.id === id)
+        : state.savedLyricsPresets.find((item) => item.id === id);
+      if (!preset) return;
+      fillControls(preset.config);
+      updatePreview();
+    });
+
+    const previewButton = document.getElementById('btn-preview-lyrics');
+    if (previewButton) {
+      previewButton.addEventListener('click', () => {
+        updatePreview(getCurrentLyricsText());
+      });
+    }
+    const resetButton = document.getElementById('btn-reset-lyrics');
+    if (resetButton) {
+      resetButton.addEventListener('click', () => {
+        fillControls(window.ZionLyricsAnimation.defaults());
+        presetSelect.value = 'current';
+        updatePreview();
+      });
+    }
+    const saveButton = document.getElementById('btn-save-lyrics-preset');
+    if (saveButton && presetName) {
+      saveButton.addEventListener('click', () => {
+        const name = presetName.value.trim().slice(0, 40);
+        if (!name) {
+          showToast('Enter a name for this lyrics preset.', 'warning');
+          presetName.focus();
+          return;
+        }
+        const config = readConfig();
+        const existing = state.savedLyricsPresets.find((preset) => preset.name.toLowerCase() === name.toLowerCase());
+        if (existing) {
+          existing.config = config;
+        } else {
+          state.savedLyricsPresets.push({
+            id: `custom-${Date.now()}`,
+            name,
+            config
+          });
+        }
+        refreshPresetList();
+        const saved = state.savedLyricsPresets.find((preset) => preset.name.toLowerCase() === name.toLowerCase());
+        if (saved) presetSelect.value = `custom:${saved.id}`;
+        triggerAutoSave();
+        showToast(`Saved lyrics preset "${name}".`, 'success');
+      });
+    }
+
+    const applyButton = document.getElementById('btn-apply-animated-lyrics');
+    if (applyButton) {
+      applyButton.addEventListener('click', () => {
+        state.lyricsAnimation = readConfig();
+        setPresentationMode('animated');
+        modal.classList.remove('open');
+      });
+    }
+    const normalButton = document.getElementById('btn-use-normal-lyrics');
+    if (normalButton) {
+      normalButton.addEventListener('click', () => {
+        setPresentationMode('normal');
+        modal.classList.remove('open');
+      });
+    }
+
+    updateModeButton();
+  }
+
   function initStageModal() {
     const btnOpenStageModal = document.getElementById('btn-open-stage-modal');
     const modalStage = document.getElementById('modal-stage');

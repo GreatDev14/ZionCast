@@ -1116,6 +1116,22 @@ class RemoteServer {
       return;
     }
 
+    if (url.pathname === '/lyrics-animation.js') {
+      try {
+        const script = fs.readFileSync(path.join(__dirname, 'lyrics-animation.js'), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store'
+        });
+        res.end(script);
+      } catch (err) {
+        console.error('Could not serve the shared lyrics animation engine:', err);
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Lyrics animation engine unavailable');
+      }
+      return;
+    }
+
     // 6b. App Icons & PWA Manifest for "Add to Home Screen" on Android & iPhone
     if (url.pathname === '/icon.png' || url.pathname === '/apple-touch-icon.png' || url.pathname === '/favicon.ico') {
       try {
@@ -4267,6 +4283,9 @@ renderCamerasUI(state);
       white-space: pre-wrap;
       word-break: break-word;
     }
+    #lt-container.is-ticker {
+      overflow: hidden;
+    }
     #lt-ticker {
       position: fixed;
       bottom: 0;
@@ -4290,6 +4309,18 @@ renderCamerasUI(state);
       animation: tickerScroll 20s linear infinite;
       padding-left: 100vw;
     }
+    .animated-lyrics-word {
+      display: inline-block;
+      opacity: 0;
+      animation-fill-mode: both;
+    }
+    @keyframes zc-lyrics-fade { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes zc-lyrics-up { from { opacity: 0; transform: translateY(28px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes zc-lyrics-down { from { opacity: 0; transform: translateY(-28px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes zc-lyrics-left { from { opacity: 0; transform: translateX(36px); } to { opacity: 1; transform: translateX(0); } }
+    @keyframes zc-lyrics-right { from { opacity: 0; transform: translateX(-36px); } to { opacity: 1; transform: translateX(0); } }
+    @keyframes zc-lyrics-word { from { opacity: 0; transform: translateY(0.25em); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes zc-lyrics-ticker { from { transform: translateX(var(--ticker-start-x, 100vw)); } to { transform: translateX(-100%); } }
     @keyframes tickerScroll {
       0% { transform: translateX(0); }
       100% { transform: translateX(-100%); }
@@ -4303,20 +4334,34 @@ renderCamerasUI(state);
         <span id="lt-badge" class="lt-badge">LIVE</span>
         <span id="lt-item-title" class="lt-item-title"></span>
       </div>
-      <div id="lt-body" class="lt-body"></div>
+      <div id="lt-body" class="lt-body animated-lyrics-text"></div>
     </div>
   </div>
   <div id="lt-ticker">
     <div id="lt-ticker-text" class="ticker-content"></div>
   </div>
 
+  <script src="/lyrics-animation.js"></script>
   <script>
     const container = document.getElementById('lt-container');
     const badge = document.getElementById('lt-badge');
     const itemTitle = document.getElementById('lt-item-title');
     const body = document.getElementById('lt-body');
+    const card = document.querySelector('.lt-card');
+    const header = document.querySelector('.lt-header');
     const ticker = document.getElementById('lt-ticker');
     const tickerText = document.getElementById('lt-ticker-text');
+    let activeAnimationSignature = '';
+
+    function clearAnimatedOverlay() {
+      window.ZionLyricsAnimation.hide(container);
+      container.style.cssText = '';
+      card.style.cssText = '';
+      body.style.cssText = '';
+      body.className = 'lt-body animated-lyrics-text';
+      header.style.display = '';
+      activeAnimationSignature = '';
+    }
 
     function updateView(state) {
       if (state.bannerActive && state.bannerText) {
@@ -4328,12 +4373,33 @@ renderCamerasUI(state);
 
       if (state.blackout || state.clearText || state.themeOnly || !state.currentSlideBody) {
         container.classList.remove('visible');
+        clearAnimatedOverlay();
         return;
       }
 
       badge.textContent = state.currentSlideLabel || 'LIVE';
       itemTitle.textContent = state.activeItemTitle || '';
-      body.textContent = state.currentSlideBody || '';
+      const animationConfig = state.presentationMode === 'animated' && state.lyricsAnimation
+        ? window.ZionLyricsAnimation.normalize(state.lyricsAnimation)
+        : null;
+      if (animationConfig) {
+        const signature = JSON.stringify([state.currentSlideBody || '', animationConfig]);
+        if (signature !== activeAnimationSignature) {
+          window.ZionLyricsAnimation.render(container, state.currentSlideBody || '', animationConfig);
+          card.style.background = 'transparent';
+          card.style.backdropFilter = 'none';
+          card.style.border = '0';
+          card.style.borderLeft = '0';
+          card.style.boxShadow = 'none';
+          card.style.padding = '0';
+          card.style.gap = '6px';
+          header.style.display = animationConfig.animation === 'scrolling-ticker' ? 'none' : '';
+          activeAnimationSignature = signature;
+        }
+      } else {
+        if (activeAnimationSignature) clearAnimatedOverlay();
+        body.textContent = state.currentSlideBody || '';
+      }
       container.classList.add('visible');
     }
 

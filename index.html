@@ -137,6 +137,12 @@
 
       <!-- Fast Stage Output Toggles -->
       <div class="fast-actions">
+        <button id="btn-lyrics-display-mode" class="btn-fast" title="Toggle between the existing Normal Display and Animated Lyrics Display">
+          Lyrics: Normal
+        </button>
+        <button id="btn-open-lyrics-studio" class="btn-fast" title="Customize animated lyrics typography, position and effects">
+          Lyrics Studio
+        </button>
         <button id="btn-fast-blackout" class="btn-fast" title="Shortcut: Press 'B'">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect width="18" height="18" x="3" y="3" rx="2"></rect></svg>
           Blackout (B)
@@ -998,6 +1004,150 @@
   </footer>
 
   <!-- ================= MODALS ================= -->
+
+    <!-- Lyrics Animation Studio -->
+    <div id="modal-lyrics-studio" class="modal-overlay">
+      <div class="modal-container lyrics-studio-modal">
+        <div class="modal-header">
+          <span class="modal-title">Lyrics Animation Studio</span>
+          <button class="modal-close-btn" data-close="modal-lyrics-studio">&times;</button>
+        </div>
+        <div class="modal-body lyrics-studio-body">
+          <div class="lyrics-preview-stage" id="lyrics-preview-stage">
+            <div class="lyrics-preview-caption">OFF-AIR PREVIEW · Current lyric slide</div>
+            <div id="lyrics-preview-overlay" class="animated-lyrics-overlay">
+              <div class="animated-lyrics-text" id="lyrics-preview-text"></div>
+            </div>
+          </div>
+
+          <div class="lyrics-studio-presets">
+            <div class="lyrics-studio-field">
+              <label class="form-label" for="lyrics-preset-select">Starting preset</label>
+              <select id="lyrics-preset-select" class="form-select"></select>
+            </div>
+            <div class="lyrics-studio-field lyrics-save-preset">
+              <label class="form-label" for="lyrics-preset-name">Save current settings as a preset</label>
+              <div class="lyrics-preset-save-row">
+                <input id="lyrics-preset-name" class="form-input" type="text" maxlength="40" placeholder="My worship preset">
+                <button id="btn-save-lyrics-preset" class="btn-secondary" type="button">Save Preset</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="lyrics-studio-controls">
+            <section class="lyrics-control-section">
+              <h3>Typography</h3>
+              <div class="lyrics-control-grid">
+                <label class="lyrics-studio-field">Font family
+                  <select id="lyrics-font-family" class="form-select">
+                    <option value="Outfit">Outfit</option>
+                    <option value="Inter">Inter</option>
+                    <option value="Cinzel">Cinzel</option>
+                    <option value="Playfair Display">Playfair Display</option>
+                    <option value="Georgia">Georgia</option>
+                    <option value="Arial">Arial</option>
+                  </select>
+                </label>
+                <label class="lyrics-studio-field">Font size <output id="lyrics-font-size-value">38 px</output>
+                  <input id="lyrics-font-size" type="range" min="16" max="96" step="1">
+                </label>
+                <label class="lyrics-studio-field">Font colour
+                  <input id="lyrics-font-color" type="color">
+                </label>
+                <label class="lyrics-studio-field">Text alignment
+                  <select id="lyrics-text-align" class="form-select">
+                    <option value="left">Left</option>
+                    <option value="center">Centre</option>
+                    <option value="right">Right</option>
+                  </select>
+                </label>
+                <label class="lyrics-studio-field">Letter spacing <output id="lyrics-letter-spacing-value">0 px</output>
+                  <input id="lyrics-letter-spacing" type="range" min="-2" max="12" step="0.5">
+                </label>
+                <label class="lyrics-studio-field">Line spacing <output id="lyrics-line-spacing-value">1.3</output>
+                  <input id="lyrics-line-spacing" type="range" min="0.8" max="2.5" step="0.1">
+                </label>
+                <label class="lyrics-studio-check"><input id="lyrics-bold" type="checkbox"> Bold</label>
+                <label class="lyrics-studio-check"><input id="lyrics-italic" type="checkbox"> Italic</label>
+              </div>
+            </section>
+
+            <section class="lyrics-control-section">
+              <h3>Text appearance</h3>
+              <div class="lyrics-control-grid">
+                <label class="lyrics-studio-check"><input id="lyrics-shadow" type="checkbox"> Text shadow</label>
+                <label class="lyrics-studio-field">Text outline <output id="lyrics-outline-value">0 px</output>
+                  <input id="lyrics-outline-width" type="range" min="0" max="8" step="1">
+                </label>
+                <label class="lyrics-studio-field">Outline colour
+                  <input id="lyrics-outline-color" type="color">
+                </label>
+                <label class="lyrics-studio-check"><input id="lyrics-background-box" type="checkbox"> Background box</label>
+                <label class="lyrics-studio-field">Box colour
+                  <input id="lyrics-background-color" type="color">
+                </label>
+                <label class="lyrics-studio-field">Box opacity <output id="lyrics-background-opacity-value">72%</output>
+                  <input id="lyrics-background-opacity" type="range" min="0" max="95" step="1">
+                </label>
+              </div>
+            </section>
+
+            <section class="lyrics-control-section">
+              <h3>Position &amp; animation</h3>
+              <div class="lyrics-control-grid">
+                <label class="lyrics-studio-field">Position
+                  <select id="lyrics-position" class="form-select">
+                    <option value="top-left">Top left</option>
+                    <option value="top-center">Top centre</option>
+                    <option value="top-right">Top right</option>
+                    <option value="bottom-left">Bottom left</option>
+                    <option value="bottom-center">Bottom centre</option>
+                    <option value="bottom-right">Bottom right</option>
+                    <option value="middle">Middle</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+                <label class="lyrics-studio-field">Horizontal <output id="lyrics-horizontal-value">50%</output>
+                  <input id="lyrics-horizontal" type="range" min="0" max="100" step="1">
+                </label>
+                <label class="lyrics-studio-field">Vertical <output id="lyrics-vertical-value">88%</output>
+                  <input id="lyrics-vertical" type="range" min="0" max="100" step="1">
+                </label>
+                <label class="lyrics-studio-field">Effect
+                  <select id="lyrics-animation" class="form-select">
+                    <option value="none">No Animation</option>
+                    <option value="fade-in">Fade In</option>
+                    <option value="slide-up">Slide Up</option>
+                    <option value="slide-down">Slide Down</option>
+                    <option value="slide-left">Slide Left</option>
+                    <option value="slide-right">Slide Right</option>
+                    <option value="typewriter">Typewriter</option>
+                    <option value="word-reveal">Word Reveal</option>
+                    <option value="scrolling-ticker">Scrolling Ticker</option>
+                  </select>
+                </label>
+                <label class="lyrics-studio-field">Animation speed <output id="lyrics-speed-value">5</output>
+                  <input id="lyrics-speed" type="range" min="1" max="10" step="1">
+                </label>
+                <label class="lyrics-studio-field">Transition duration <output id="lyrics-duration-value">0.65 s</output>
+                  <input id="lyrics-duration" type="range" min="0.15" max="5" step="0.05">
+                </label>
+              </div>
+            </section>
+          </div>
+        </div>
+        <div class="modal-footer lyrics-studio-footer">
+          <div>
+            <button id="btn-preview-lyrics" class="btn-secondary" type="button">Preview Current Slide</button>
+            <button id="btn-reset-lyrics" class="btn-secondary" type="button">Reset</button>
+          </div>
+          <div>
+            <button id="btn-use-normal-lyrics" class="btn-secondary" type="button">Use Normal Display</button>
+            <button id="btn-apply-animated-lyrics" class="btn-primary" type="button">Apply Animated Display</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
   <!-- 1. Song Editor / Creator Modal -->
   <div id="modal-song" class="modal-overlay">
@@ -1982,6 +2132,7 @@ My chains are gone, I've been set free..."></textarea>
 <script src="camera-stabilizer.js"></script>
 <script src="worship-motion-engine.js"></script>
 <script src="bible-search-engine.js"></script>
+<script src="lyrics-animation.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

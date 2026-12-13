@@ -66,6 +66,7 @@
   window.addEventListener('resize', syncDisplayImageFitMode);
   const scrim = document.getElementById('display-scrim');
   const textContainer = document.getElementById('display-text-container');
+  const animatedLyricsContainer = document.getElementById('display-animated-lyrics');
   const badgeTitle = document.getElementById('display-badge');
   const bodyText = document.getElementById('display-body');
   const subtitleText = document.getElementById('display-subtitle');
@@ -176,6 +177,7 @@
       return url;
     }
     const normalized = url.replace(/\\/g, '/');
+    if (!normalized.startsWith('/') && !/^[a-zA-Z]:\//.test(normalized)) return normalized;
     const encoded = normalized
       .split('/')
       .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg)) ? seg : encodeURIComponent(seg))
@@ -1288,6 +1290,33 @@
     }).catch(() => {});
   }
 
+  function getAnimatedLyricsText() {
+    const slide = state.activeSlide;
+    if (!slide) return '';
+    if (slide.isDualComparison && slide.dualPrimary && slide.dualSecondary) {
+      return `${slide.dualPrimary.label || 'PRIMARY'}\n${slide.dualPrimary.text || ''}\n\n${slide.dualSecondary.label || 'SECONDARY'}\n${slide.dualSecondary.text || ''}`;
+    }
+    return String(slide.body || '');
+  }
+
+  function syncAnimatedLyricsDisplay() {
+    if (state.presentationMode !== 'animated') {
+      window.ZionLyricsAnimation.hide(animatedLyricsContainer);
+      return;
+    }
+
+    const text = getAnimatedLyricsText();
+    const shouldShow = !!text.trim() && !state.clearText && !state.themeOnly && !state.blackout;
+    if (!shouldShow) {
+      window.ZionLyricsAnimation.hide(animatedLyricsContainer);
+      return;
+    }
+
+    textContainer.style.display = 'none';
+    if (scrim) scrim.style.opacity = '0';
+    window.ZionLyricsAnimation.render(animatedLyricsContainer, text, state.lyricsAnimation);
+  }
+
   function applyDisplayState(newState) {
     state = { ...state, ...newState };
 
@@ -1820,6 +1849,7 @@
 
     // 9. Live Camera Broadcast Watermark
     syncCameraWatermarkOverlay();
+    syncAnimatedLyricsDisplay();
   }
 
   // =========================================================================
