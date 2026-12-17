@@ -82,6 +82,10 @@ contextBridge.exposeInMainWorld('zionApi', {
   tvRecStop: () => ipcRenderer.invoke('tv-rec-stop'),
   tvRecList: () => ipcRenderer.invoke('tv-rec-list'),
   tvRecOpenFolder: (filePath) => ipcRenderer.invoke('tv-rec-open-folder', filePath),
+  onTvRecShutdown: (callback) => {
+    ipcRenderer.once('tv-rec-shutdown', () => callback());
+  },
+  tvRecShutdownReady: () => ipcRenderer.invoke('tv-rec-shutdown-ready'),
 
   // Platform
   platform: process.platform

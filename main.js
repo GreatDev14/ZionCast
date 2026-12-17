@@ -4,6 +4,7 @@ const fs = require('fs');
 const https = require('https');
 const { spawn } = require('child_process');
 const remoteServer = require('./remote-server.js');
+const { createSerializedChunkWriter } = require('./recording-health.js');
 
 // Ensure high-performance GPU acceleration & zero background throttling
 if (app && app.commandLine) app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -118,6 +119,14 @@ function createControlWindow() {
 
   controlWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
     console.log(`[Renderer Console L${line}] ${message}`);
+  });
+
+  controlWindow.on('close', (event) => {
+    if ((!tvRecStream && !tvRecFinalizing) || tvRecShutdownReady) return;
+    event.preventDefault();
+    if (tvRecShutdownRequested) return;
+    tvRecShutdownRequested = true;
+    controlWindow.webContents.send('tv-rec-shutdown');
   });
 
   controlWindow.on('closed', () => {
@@ -1298,6 +1307,12 @@ let tvRecFilePath = '';
 let tvRecFileName = '';
 let tvRecBytes = 0;
 let tvRecStartedAt = 0;
+let tvRecWriter = null;
+let tvRecLastStorageCheckAt = 0;
+let tvRecLastFreeBytes = null;
+let tvRecFinalizing = false;
+let tvRecShutdownRequested = false;
+let tvRecShutdownReady = false;
 
 function getTvRecordingsDir() {
   let baseDir = '';
@@ -1309,6 +1324,16 @@ function getTvRecordingsDir() {
   const recDir = path.join(baseDir, 'ZionCast Recordings');
   try { fs.mkdirSync(recDir, { recursive: true }); } catch (_) {}
   return recDir;
+}
+
+function getTvRecFreeBytes(dir) {
+  try {
+    if (typeof fs.statfsSync !== 'function') return null;
+    const stats = fs.statfsSync(dir);
+    return Number(stats.bavail) * Number(stats.bsize);
+  } catch (_) {
+    return null;
+  }
 }
 
 let tvRecMimeType = '';
@@ -1485,10 +1510,61 @@ function finalizeTvRecStreamSync() {
     try { tvRecStream.end(); } catch (_) {}
     tvRecStream = null;
   }
+  tvRecWriter = null;
 }
 
-app.on('before-quit', () => {
-  finalizeTvRecStreamSync();
+app.on('before-quit', (event) => {
+  if ((!tvRecStream && !tvRecFinalizing) || tvRecShutdownReady) {
+    finalizeTvRecStreamSync();
+    return;
+  }
+  event.preventDefault();
+  if (tvRecShutdownRequested) return;
+  tvRecShutdownRequested = true;
+  if (controlWindow && !controlWindow.isDestroyed()) {
+    controlWindow.webContents.send('tv-rec-shutdown');
+    return;
+  }
+  if (tvRecFinalizing) {
+    const waitForFinalization = () => {
+      if (tvRecFinalizing || tvRecStream) {
+        setTimeout(waitForFinalization, 250);
+        return;
+      }
+      tvRecShutdownReady = true;
+      app.quit();
+    };
+    waitForFinalization();
+    return;
+  }
+  const writer = tvRecWriter;
+  tvRecWriter = null;
+  tvRecStream = null;
+  Promise.resolve(writer ? writer.close() : null).finally(() => {
+    tvRecShutdownReady = true;
+    app.quit();
+  });
+});
+
+ipcMain.handle('tv-rec-shutdown-ready', async () => {
+  if (!tvRecShutdownRequested) return { ok: false };
+  while (tvRecFinalizing) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (tvRecWriter) {
+    const writer = tvRecWriter;
+    tvRecWriter = null;
+    tvRecStream = null;
+    const result = await writer.close();
+    tvRecBytes = result.bytes;
+    if (result.error) {
+      console.warn('[TV Recorder Shutdown] Pending recording writes failed; partial file was preserved.');
+    }
+    tvRecStartedAt = 0;
+  }
+  tvRecShutdownReady = true;
+  app.quit();
+  return { ok: true };
 });
 
 ipcMain.handle('tv-rec-get-source', async (event, opts = {}) => {
@@ -1523,7 +1599,7 @@ ipcMain.handle('tv-rec-get-source', async (event, opts = {}) => {
 
 ipcMain.handle('tv-rec-start', async (_event, opts = {}) => {
   try {
-    finalizeTvRecStreamSync();
+    if (tvRecStream || tvRecFinalizing) return { ok: false, error: 'A recording is already active or being finalized.' };
     const recordingsDir = getTvRecordingsDir();
     const now = new Date();
     const pad2 = n => String(n).padStart(2, '0');
@@ -1536,46 +1612,93 @@ ipcMain.handle('tv-rec-start', async (_event, opts = {}) => {
     tvRecFilePath = path.join(recordingsDir, tvRecFileName);
     tvRecBytes = 0;
     tvRecStartedAt = Date.now();
+    tvRecLastStorageCheckAt = Date.now();
+    tvRecLastFreeBytes = getTvRecFreeBytes(recordingsDir);
     tvRecStream = fs.createWriteStream(tvRecFilePath);
+    const writer = createSerializedChunkWriter(tvRecStream);
+    tvRecWriter = writer;
     tvRecStream.on('error', (err) => {
+      writer.fail(err);
       console.warn('[TV Recorder Write Error]', err.message);
     });
-    return { ok: true, filePath: tvRecFilePath, fileName: tvRecFileName, recordingsDir };
+    await new Promise((resolve, reject) => {
+      tvRecStream.once('open', resolve);
+      tvRecStream.once('error', reject);
+    });
+    return {
+      ok: true,
+      filePath: tvRecFilePath,
+      fileName: tvRecFileName,
+      recordingsDir,
+      availableBytes: tvRecLastFreeBytes
+    };
   } catch (err) {
+    if (tvRecStream) {
+      try { tvRecStream.destroy(); } catch (_) {}
+      tvRecStream = null;
+    }
+    tvRecWriter = null;
+    tvRecStartedAt = 0;
     return { ok: false, error: err.message || String(err) };
   }
 });
 
 ipcMain.handle('tv-rec-chunk', async (_event, chunkData) => {
   try {
-    if (!tvRecStream || !chunkData) return { ok: false, bytes: tvRecBytes };
+    if (!tvRecStream || !tvRecWriter || !chunkData) {
+      return { ok: false, error: 'Recording output is not accepting chunks.', bytes: tvRecBytes };
+    }
+    if (tvRecWriter.error) {
+      return { ok: false, error: tvRecWriter.error.message || String(tvRecWriter.error), bytes: tvRecBytes };
+    }
     const buf = Buffer.isBuffer(chunkData)
       ? chunkData
       : (chunkData instanceof Uint8Array ? Buffer.from(chunkData) : Buffer.from(new Uint8Array(chunkData)));
     if (buf.length > 0) {
-      tvRecStream.write(buf);
-      tvRecBytes += buf.length;
+      const writer = tvRecWriter;
+      await writer.write(buf);
+      tvRecBytes = writer.bytesWritten;
     }
-    return { ok: true, bytes: tvRecBytes };
+    const now = Date.now();
+    if (now - tvRecLastStorageCheckAt >= 10000) {
+      tvRecLastStorageCheckAt = now;
+      tvRecLastFreeBytes = getTvRecFreeBytes(path.dirname(tvRecFilePath));
+    }
+    return { ok: true, bytes: tvRecBytes, availableBytes: tvRecLastFreeBytes };
   } catch (err) {
+    if (tvRecWriter && !tvRecWriter.error) tvRecWriter.fail(err);
     return { ok: false, error: err.message || String(err), bytes: tvRecBytes };
   }
 });
 
 ipcMain.handle('tv-rec-stop', async () => {
+  if (tvRecFinalizing) return { ok: false, error: 'Recording finalization is already in progress.' };
+  tvRecFinalizing = true;
   try {
     const filePath = tvRecFilePath;
     const fileName = tvRecFileName;
-    const bytes = tvRecBytes;
     const durationSec = tvRecStartedAt ? Math.max(0, Math.round((Date.now() - tvRecStartedAt) / 1000)) : 0;
-    if (tvRecStream) {
-      const s = tvRecStream;
-      tvRecStream = null;
-      await new Promise((resolve) => {
-        try { s.end(() => resolve()); } catch (_) { resolve(); }
-      });
-    }
+    const writer = tvRecWriter;
+    tvRecWriter = null;
+    tvRecStream = null;
+    const writeResult = writer
+      ? await writer.close()
+      : { bytes: tvRecBytes, error: new Error('Recording output writer is unavailable.') };
+    tvRecBytes = writeResult.bytes;
+    const bytes = tvRecBytes;
+    const writeError = writeResult.error;
     tvRecStartedAt = 0;
+    if (writeError) {
+      return {
+        ok: false,
+        error: `Recording write failed; the partial file was preserved. ${writeError.message || writeError}`,
+        filePath,
+        fileName,
+        bytes,
+        durationSec,
+        format: path.extname(filePath).replace(/^\./, '').toLowerCase() || 'webm'
+      };
+    }
     const finalized = await ensureIosCompatibleMp4(filePath, tvRecMimeType, tvRecHasAudio);
     tvRecMimeType = '';
     return {
@@ -1591,6 +1714,8 @@ ipcMain.handle('tv-rec-stop', async () => {
     };
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
+  } finally {
+    tvRecFinalizing = false;
   }
 });
 

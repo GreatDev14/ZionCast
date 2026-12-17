@@ -885,6 +885,9 @@ class RemoteServer {
             this.stageMicInfo = {
               pubId: msg.pubId || '',
               label: msg.label || 'Stage Speaker Mic Phone',
+              micStatus: ['ready', 'permission-unavailable', 'track-unavailable', 'track-muted', 'muted', 'audio-context-suspended'].includes(msg.micStatus)
+                ? msg.micStatus
+                : 'checking',
               connectedAt: Date.now()
             };
             this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
@@ -6335,8 +6338,12 @@ renderCamerasUI(state);
       var vuRaf = null;
       var peers = {};
       var pendingIce = {};
+      var sseReconnectTimer = null;
       var isLive = false;
+      var isStarting = false;
       var isMuted = false;
+      var micCaptureFailure = '';
+      var micCaptureFailureStatus = '';
       var paMode = true;
       var wakeLock = null;
 
@@ -6359,27 +6366,54 @@ renderCamerasUI(state);
         } catch (_) {}
       }
 
+      function sendStageMicStatus(micStatus) {
+        return sendSignal({
+          type: 'stage-mic-hello',
+          pubId: pubId,
+          label: 'Stage Speaker Mic Phone',
+          micStatus: micStatus
+        });
+      }
+
       function updateUI() {
         if (isLive) {
+          var micTrack = rawMicStream && rawMicStream.getAudioTracks()[0];
+          var micTrackReady = !!(micTrack && micTrack.readyState === 'live' && !micTrack.muted);
+          var audioReady = !!(audioCtx && audioCtx.state === 'running');
+          var connectedPeers = Object.keys(peers).some(function(k) {
+            return peers[k] && peers[k].connectionState === 'connected';
+          });
           btnToggle.textContent = '⏹ Stop Stage Mic';
           btnToggle.className = 'mic-btn danger';
           btnMute.disabled = false;
           btnMute.textContent = isMuted ? '🔇 Muted (Tap to Unmute)' : '🔊 Mic Active';
           btnMute.classList.toggle('active', !isMuted);
-          statusPill.textContent = isMuted ? 'MUTED' : '● LIVE TO DESK';
-          statusPill.className = 'status-pill ' + (isMuted ? 'muted' : 'live');
-          orbEl.classList.toggle('live', !isMuted);
+          statusPill.textContent = isMuted ? 'MUTED' : (!micTrackReady || !audioReady ? 'MIC INPUT INTERRUPTED' : (connectedPeers ? '● STREAM CONNECTED' : 'MIC ACTIVE · WAITING FOR DESK'));
+          statusPill.className = 'status-pill ' + (isMuted || !micTrackReady || !audioReady ? 'muted' : (connectedPeers ? 'live' : ''));
+          orbEl.classList.toggle('live', !isMuted && micTrackReady && audioReady && connectedPeers);
+          if (!micTrackReady) {
+            subText.textContent = 'Microphone track is unavailable. Check microphone permission, then stop and start the microphone again.';
+          } else if (!audioReady) {
+            subText.textContent = 'Microphone audio processing is suspended. Stop and start the microphone again, then keep this page open in the foreground.';
+          } else if (document.hidden) {
+            subText.textContent = 'This phone may suspend microphone capture in the background. Return to this page and keep the screen awake.';
+          } else if (!connectedPeers) {
+            subText.textContent = 'Microphone is active on this phone; waiting for ZionCast to receive the audio stream.';
+          } else {
+            subText.textContent = 'Audio stream connected. Keep this page open in the foreground and prevent the phone from sleeping.';
+          }
         } else {
           btnToggle.textContent = '🎙️ Start Stage Mic';
           btnToggle.className = 'mic-btn primary';
           btnMute.disabled = true;
           btnMute.textContent = '🔊 Mic Active';
           btnMute.classList.remove('active');
-          statusPill.textContent = 'READY';
-          statusPill.className = 'status-pill';
+          statusPill.textContent = micCaptureFailure ? 'MICROPHONE PERMISSION / TRACK ERROR' : 'READY';
+          statusPill.className = micCaptureFailure ? 'status-pill muted' : 'status-pill';
           orbEl.classList.remove('live');
           vuFill.style.width = '0%';
           dbLabel.textContent = 'IDLE';
+          if (micCaptureFailure) subText.textContent = micCaptureFailure;
         }
         btnPa.textContent = paMode ? '🎚️ PA Limiter: ON' : '🎚️ PA Limiter: OFF';
         btnPa.classList.toggle('active', paMode);
@@ -6427,6 +6461,7 @@ renderCamerasUI(state);
         if (sse) { try { sse.close(); } catch (_) {} }
         sse = new EventSource('/api/cam-events?role=stage-mic&slot=stage-mic&pubId=' + encodeURIComponent(pubId));
         sse.onopen = function() {
+          if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
           if (onReady) onReady();
         };
         sse.onmessage = async function(ev) {
@@ -6451,10 +6486,11 @@ renderCamerasUI(state);
           } catch (_) {}
         };
         sse.onerror = function() {
-          if (isLive) {
-            setTimeout(function() {
-              if (isLive) connectSSE(function() {
-                sendSignal({ type: 'stage-mic-hello', pubId: pubId, label: 'Stage Speaker Mic Phone' });
+          if ((isLive || micCaptureFailure) && !sseReconnectTimer) {
+            sseReconnectTimer = setTimeout(function() {
+              sseReconnectTimer = null;
+              if (isLive || micCaptureFailure) connectSSE(function() {
+                sendStageMicStatus(micCaptureFailureStatus || 'ready');
               });
             }, 2500);
           }
@@ -6467,6 +6503,7 @@ renderCamerasUI(state);
         if (peers[viewerId]) { try { peers[viewerId].close(); } catch (_) {} }
         var pc = new RTCPeerConnection({ iceServers: [] });
         peers[viewerId] = pc;
+        pc.onconnectionstatechange = updateUI;
         localStream.getAudioTracks().forEach(function(t) { pc.addTrack(t, localStream); });
         pc.onicecandidate = function(ev) {
           if (ev.candidate) {
@@ -6504,10 +6541,17 @@ renderCamerasUI(state);
       }
 
       async function startStageMic() {
+        if (isLive || isStarting) return;
+        micCaptureFailure = '';
+        micCaptureFailureStatus = '';
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          subText.textContent = 'Microphone requires HTTPS. Trust the 1-time ZionCast certificate or open over HTTPS.';
+          micCaptureFailure = 'Microphone requires HTTPS. Trust the ZionCast certificate and reopen /mic over HTTPS.';
+          micCaptureFailureStatus = 'permission-unavailable';
+          updateUI();
+          connectSSE(function() { sendStageMicStatus(micCaptureFailureStatus); });
           return;
         }
+        isStarting = true;
         try {
           rawMicStream = await navigator.mediaDevices.getUserMedia({
             audio: {
@@ -6519,8 +6563,28 @@ renderCamerasUI(state);
             },
             video: false
           });
+          rawMicStream.getAudioTracks().forEach(function(track) {
+            track.onmute = function() {
+              updateUI();
+              if (isLive) sendStageMicStatus('track-muted');
+            };
+            track.onunmute = function() {
+              updateUI();
+              if (isLive) sendStageMicStatus('ready');
+            };
+            track.onended = function() {
+              updateUI();
+              if (isLive) sendStageMicStatus('track-unavailable');
+            };
+          });
           var AudioCtx = window.AudioContext || window.webkitAudioContext;
           audioCtx = new AudioCtx();
+          audioCtx.onstatechange = function() {
+            updateUI();
+            if (isLive) {
+              sendStageMicStatus(audioCtx.state === 'running' ? 'ready' : 'audio-context-suspended');
+            }
+          };
           if (audioCtx.state === 'suspended') await audioCtx.resume().catch(function() {});
           var src = audioCtx.createMediaStreamSource(rawMicStream);
           analyser = audioCtx.createAnalyser();
@@ -6544,20 +6608,44 @@ renderCamerasUI(state);
           }
           isLive = true;
           isMuted = false;
+          micCaptureFailure = '';
           updateUI();
           requestWakeLock();
           startVuMeter();
           connectSSE(function() {
-            sendSignal({ type: 'stage-mic-hello', pubId: pubId, label: 'Stage Speaker Mic Phone' });
+            sendStageMicStatus('ready');
           });
         } catch (err) {
-          subText.textContent = 'Could not access microphone: ' + (err && err.message ? err.message : err);
+          isLive = false;
+          if (vuRaf) { cancelAnimationFrame(vuRaf); vuRaf = null; }
+          Object.keys(peers).forEach(function(k) { try { peers[k].close(); } catch (_) {} });
+          peers = {};
+          pendingIce = {};
+          if (rawMicStream) {
+            rawMicStream.getTracks().forEach(function(track) { try { track.stop(); } catch (_) {} });
+            rawMicStream = null;
+          }
+          localStream = null;
+          if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+          analyser = null;
+          var reason = err && err.message ? err.message : String(err);
+          var permissionDenied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+          micCaptureFailure = 'Could not access microphone: ' + reason;
+          micCaptureFailureStatus = permissionDenied ? 'permission-unavailable' : 'track-unavailable';
+          updateUI();
+          connectSSE(function() {
+            sendStageMicStatus(micCaptureFailureStatus);
+          });
+        } finally {
+          isStarting = false;
         }
       }
 
       function stopStageMic() {
         isLive = false;
         isMuted = false;
+        micCaptureFailure = '';
+        if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
         if (vuRaf) { cancelAnimationFrame(vuRaf); vuRaf = null; }
         releaseWakeLock();
         sendSignal({ type: 'stage-mic-bye', pubId: pubId });
@@ -6581,6 +6669,7 @@ renderCamerasUI(state);
         isMuted = !isMuted;
         localStream.getAudioTracks().forEach(function(t) { t.enabled = !isMuted; });
         updateUI();
+        sendStageMicStatus(isMuted ? 'muted' : 'ready');
       });
       btnPa.addEventListener('click', function() {
         paMode = !paMode;
@@ -6591,11 +6680,16 @@ renderCamerasUI(state);
         }
       });
       document.addEventListener('visibilitychange', function() {
-        if (!document.hidden && isLive) {
-          requestWakeLock();
-          if (audioCtx && audioCtx.state === 'suspended') {
-            audioCtx.resume().catch(function() {});
+        if (isLive) {
+          if (!document.hidden) {
+            requestWakeLock();
+            if (audioCtx && audioCtx.state === 'suspended') {
+              audioCtx.resume().catch(function() {});
+            }
+          } else {
+            subText.textContent = 'This phone may suspend microphone capture in the background. Return to this page and keep the screen awake.';
           }
+          updateUI();
         }
       });
       window.addEventListener('beforeunload', function() {

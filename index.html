@@ -71,6 +71,7 @@
         <button id="btn-open-record-modal" class="btn-header-neutral" title="Record Live TV Output (Lyrics, Cameras, Videos &amp; Graphics)">
           <span class="mini-dot rec-dot" id="tv-rec-header-dot"></span>
           <span id="tv-rec-header-label">Record</span>
+          <span id="tv-rec-audio-alert" role="alert" style="display: none; color: #fca5a5; font-size: 0.68rem; font-weight: 800;">⚠ AUDIO LOST</span>
         </button>
         <button id="btn-check-updates" class="btn-header-neutral btn-version-pill" title="Check GitHub for latest ZionCast updates">
           <span id="update-badge-icon">🔄</span>
@@ -2028,14 +2029,17 @@ My chains are gone, I've been set free..."></textarea>
               <span id="tv-rec-live-dot" class="tv-rec-live-dot"></span>
               <div>
                 <div id="tv-rec-state-label" style="font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; color: #94a3b8; text-transform: uppercase;">READY TO RECORD</div>
-                <div id="tv-rec-filename" style="font-size: 0.85rem; font-weight: 600; color: #e2e8f0; margin-top: 2px;">Streams directly to disk — safe for 3+ hour services</div>
+                <div id="tv-rec-filename" style="font-size: 0.85rem; font-weight: 600; color: #e2e8f0; margin-top: 2px;">Writes recording chunks directly to disk; no short duration limit</div>
               </div>
             </div>
             <div style="text-align: right;">
               <div id="tv-rec-timer" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.35rem; font-weight: 800; color: #f8fafc; letter-spacing: 0.04em;">00:00:00</div>
               <div id="tv-rec-size" style="font-size: 0.72rem; font-weight: 700; color: #94a3b8;">0.0 MB saved</div>
+              <div id="tv-rec-storage-status" style="font-size: 0.68rem; color: #94a3b8; margin-top: 2px;">Checking disk space…</div>
             </div>
           </div>
+          <div id="tv-rec-audio-health" role="status" aria-live="polite" style="font-size: 0.74rem; font-weight: 700; color: #94a3b8; margin-top: 8px;">Microphone audio status: checking connection</div>
+          <div id="tv-rec-audio-warning" role="alert" aria-live="assertive" style="display: none; background: rgba(127, 29, 29, 0.55); border: 1px solid #ef4444; border-radius: 6px; color: #fecaca; font-size: 0.78rem; font-weight: 800; padding: 8px; margin-top: 6px;"></div>
         </div>
 
         <!-- Settings Grid -->
@@ -2065,7 +2069,7 @@ My chains are gone, I've been set free..."></textarea>
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
             <div style="display: flex; flex-direction: column; gap: 2px;">
               <span id="tv-rec-stage-mic-status" style="font-size: 0.78rem; font-weight: 700; color: #94a3b8;">○ Stage Mic Phone: Not Connected</span>
-              <span style="font-size: 0.7rem; color: #64748b;">Place an extra phone near your church speaker — camera operators can talk freely without being recorded.</span>
+              <span style="font-size: 0.7rem; color: #64748b;">Place an extra phone near your church speaker. Keep the /mic page open in the foreground and the phone awake; browser/OS background limits cannot be bypassed.</span>
             </div>
             <button id="btn-tv-rec-stage-mic-qr" type="button" class="tv-rec-btn-secondary" style="padding: 6px 10px; font-size: 0.74rem; white-space: nowrap;">📱 Connect Mic Phone</button>
           </div>
@@ -2073,7 +2077,7 @@ My chains are gone, I've been set free..."></textarea>
             <img id="tv-rec-stage-mic-qr-img" src="" alt="Stage Mic QR" style="width: 112px; height: 112px; border-radius: 8px; background: #fff; padding: 4px; flex-shrink: 0;">
             <div style="display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1;">
               <div style="font-size: 0.76rem; font-weight: 700; color: #34d399;">Scan with Dedicated Mic Phone</div>
-              <div style="font-size: 0.7rem; color: #94a3b8; line-height: 1.4;">1. Connect mic phone to the same church Wi-Fi / Hotspot.<br>2. Scan this QR or open URL below, tap <strong>Start Stage Mic</strong>, and set phone near the church speaker.</div>
+              <div style="font-size: 0.7rem; color: #94a3b8; line-height: 1.4;">1. Connect mic phone to the same church Wi-Fi / Hotspot.<br>2. Scan this QR or open URL below, tap <strong>Start Stage Mic</strong>, keep this page in the foreground, and prevent the phone from sleeping.</div>
               <div id="tv-rec-stage-mic-url" style="font-size: 0.72rem; font-family: monospace; color: #38bdf8; word-break: break-all;"></div>
             </div>
           </div>
@@ -2133,6 +2137,7 @@ My chains are gone, I've been set free..."></textarea>
 <script src="worship-motion-engine.js"></script>
 <script src="bible-search-engine.js"></script>
 <script src="lyrics-animation.js"></script>
+<script src="recording-health.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

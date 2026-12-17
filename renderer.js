@@ -1857,17 +1857,46 @@
   // 5b. DEDICATED STAGE SPEAKER MIC PHONE (/mic) — AUDIO-ONLY WEBRTC RECEIVER
   // =========================================================================
   let stageMicPc = null;
-  let stageMicStream = null;
+  const stageMicRemoteAudio = { track: null, stream: null, sink: null };
   let stageMicPendingIce = [];
-  let stageMicAudioSink = null;
+  let stageMicPhoneConnected = false;
+  let stageMicPhoneStatus = 'checking';
+  let stageMicHealthTimer = null;
+  let stageMicReconnectTimer = null;
+  let stageMicReconnectAttempt = 0;
+  let stageMicWasInterrupted = false;
+  let stageMicRestoreNoticeTimer = null;
+  let stageMicCurrentHealth = 'checking';
+
+  function logStageMicDiagnostic(event, details = {}) {
+    const track = stageMicRemoteAudio.track;
+    const counters = stageMicPc && stageMicPc.__stageMicCounters;
+    console.info('[Stage Mic Diagnostic]', JSON.stringify({
+      at: new Date().toISOString(),
+      event,
+      recordingActive: !!window.__zcTvRecordingActive,
+      phoneConnected: stageMicPhoneConnected,
+      phoneStatus: stageMicPhoneStatus,
+      peerState: stageMicPc ? (stageMicPc.iceConnectionState || stageMicPc.connectionState) : 'unavailable',
+      trackState: track ? track.readyState : 'unavailable',
+      trackMuted: track ? !!track.muted : null,
+      receivedPackets: counters ? counters.packets : null,
+      receivedBytes: counters ? counters.bytes : null,
+      receivedSamples: counters ? counters.samples : null,
+      decodedSampleCounterAvailable: counters ? !!counters.samplesAvailable : null,
+      ...details
+    }));
+  }
 
   function updateStageMicStatusUI() {
     const lbl = document.getElementById('tv-rec-stage-mic-status');
-    const isLive = !!(stageMicStream && stageMicStream.getAudioTracks().some(t => t.readyState === 'live'));
+    const isLive = stageMicPhoneConnected;
     if (lbl) {
       if (isLive) {
-        lbl.textContent = '● Stage Mic Phone LIVE — Camera Crew Voices Isolated!';
-        lbl.style.color = '#34d399';
+        lbl.textContent = stageMicPhoneStatus === 'permission-unavailable'
+          ? '⚠ Phone connected — microphone permission unavailable'
+          : '● Stage Mic Phone connected';
+        lbl.style.color = stageMicPhoneStatus === 'permission-unavailable' ? '#fca5a5' : '#38bdf8';
       } else {
         lbl.textContent = '○ Stage Mic Phone: Not Connected';
         lbl.style.color = '#94a3b8';
@@ -1875,40 +1904,295 @@
     }
   }
 
+  function updateStageMicHealthUI(status) {
+    const previousStatus = stageMicCurrentHealth;
+    stageMicCurrentHealth = status;
+    const health = document.getElementById('tv-rec-audio-health');
+    const warning = document.getElementById('tv-rec-audio-warning');
+    const headerAlert = document.getElementById('tv-rec-audio-alert');
+    const recording = !!window.__zcTvRecordingActive;
+    const labels = {
+      'phone-disconnected': 'Phone disconnected — audio is not reaching ZionCast',
+      'permission-unavailable': 'Microphone permission is unavailable on the phone',
+      'track-unavailable': 'Phone connected, but microphone audio track is unavailable',
+      muted: 'Microphone is muted on the phone',
+      'audio-context-suspended': 'Phone microphone audio processing is suspended',
+      'mixer-unavailable': 'Incoming audio samples are not attached to the recording mixer',
+      reconnecting: 'Microphone connection interrupted — reconnecting',
+      interrupted: 'No microphone audio samples are arriving',
+      checking: 'Phone connected — checking for microphone audio',
+      receiving: 'Microphone audio samples are arriving'
+    };
+    const bad = status === 'phone-disconnected' || status === 'permission-unavailable' || status === 'track-unavailable' ||
+      status === 'audio-context-suspended' || status === 'muted' ||
+      status === 'mixer-unavailable' || status === 'reconnecting' || status === 'interrupted';
+
+    if (recording && status !== previousStatus && (bad || status === 'receiving')) {
+      logStageMicDiagnostic(
+        status === 'receiving'
+          ? (stageMicWasInterrupted ? 'audio-restored' : 'audio-stream-validated')
+          : (status === 'interrupted' ? 'incoming-audio-samples-stalled' : 'audio-health-change'),
+        { from: previousStatus, to: status }
+      );
+    }
+
+    if (headerAlert) {
+      headerAlert.style.display = recording && bad ? 'inline' : 'none';
+      headerAlert.textContent = status === 'phone-disconnected'
+        ? '⚠ MIC PHONE OFFLINE'
+        : (status === 'audio-context-suspended'
+          ? '⚠ PHONE AUDIO SUSPENDED'
+          : (status === 'mixer-unavailable' ? '⚠ AUDIO MIXER DETACHED' : '⚠ AUDIO LOST'));
+    }
+
+    if (health) {
+      health.textContent = `Audio health: ${labels[status] || labels.checking}`;
+      health.style.color = bad ? '#fca5a5' : (status === 'receiving' ? '#34d399' : '#fbbf24');
+    }
+
+    if (warning) {
+      if (status === 'receiving') {
+        if (stageMicWasInterrupted && recording) {
+          warning.textContent = 'MICROPHONE AUDIO RESTORED — RECORDING CONTINUES.';
+          warning.style.display = 'block';
+          if (previousStatus !== 'receiving') showToast('🎙️ Microphone audio restored — recording continues.');
+          if (stageMicRestoreNoticeTimer) clearTimeout(stageMicRestoreNoticeTimer);
+          stageMicRestoreNoticeTimer = setTimeout(() => {
+            warning.style.display = 'none';
+            stageMicRestoreNoticeTimer = null;
+          }, 8000);
+        } else {
+          warning.style.display = 'none';
+        }
+        stageMicWasInterrupted = false;
+      } else if (bad) {
+        stageMicWasInterrupted = true;
+        if (recording && previousStatus !== status) {
+          showToast('⚠️ Microphone audio has been interrupted. Video recording continues.');
+        }
+        if (stageMicRestoreNoticeTimer) {
+          clearTimeout(stageMicRestoreNoticeTimer);
+          stageMicRestoreNoticeTimer = null;
+        }
+        warning.textContent = recording
+          ? status === 'muted'
+            ? 'WARNING: MICROPHONE PHONE IS MUTED — VIDEO RECORDING IS STILL ACTIVE.'
+            : status === 'audio-context-suspended'
+              ? 'WARNING: PHONE AUDIO PROCESSING IS SUSPENDED — VIDEO RECORDING IS STILL ACTIVE.'
+              : status === 'mixer-unavailable'
+                ? 'WARNING: INCOMING MIC AUDIO IS NOT ATTACHED TO THE RECORDING MIXER — VIDEO RECORDING IS STILL ACTIVE.'
+              : 'WARNING: MICROPHONE AUDIO LOST — VIDEO RECORDING IS STILL ACTIVE.'
+          : `WARNING: ${labels[status].toUpperCase()}.`;
+        warning.style.display = 'block';
+      } else if (status !== 'receiving') {
+        warning.style.display = 'none';
+      }
+    }
+  }
+
   function stopStageMicReceiver() {
+    if (stageMicHealthTimer) { clearTimeout(stageMicHealthTimer); stageMicHealthTimer = null; }
+    if (stageMicReconnectTimer) { clearTimeout(stageMicReconnectTimer); stageMicReconnectTimer = null; }
     if (stageMicPc) {
       try { stageMicPc.close(); } catch (_) {}
       stageMicPc = null;
     }
     stageMicPendingIce = [];
-    stageMicStream = null;
-    if (stageMicAudioSink) {
-      try { stageMicAudioSink.pause(); stageMicAudioSink.srcObject = null; stageMicAudioSink.remove(); } catch (_) {}
-      stageMicAudioSink = null;
-    }
+    const health = window.ZionCastRecordingHealth;
+    if (health && health.syncRemoteAudioTrack) health.syncRemoteAudioTrack(stageMicRemoteAudio, null);
     updateStageMicStatusUI();
+    updateStageMicHealthUI(stageMicPhoneConnected
+      ? (stageMicPhoneStatus === 'permission-unavailable' ? 'permission-unavailable' : 'track-unavailable')
+      : 'phone-disconnected');
   }
 
-  async function startStageMicReceiver() {
+  function scheduleStageMicRecovery(pc, immediate = false) {
+    if (stageMicPc !== pc || !stageMicPhoneConnected || stageMicReconnectTimer) return;
+    const delay = immediate ? 0 : Math.min(15000, 1000 * (2 ** Math.min(stageMicReconnectAttempt, 4)));
+    stageMicReconnectTimer = setTimeout(() => {
+      stageMicReconnectTimer = null;
+      if (stageMicPc !== pc || !stageMicPhoneConnected) return;
+      stageMicReconnectAttempt += 1;
+      logStageMicDiagnostic('receiver-reconnect-attempt', { attempt: stageMicReconnectAttempt });
+      startStageMicReceiver(true);
+    }, delay);
+  }
+
+  function monitorStageMic(pc) {
+    if (stageMicPc !== pc || pc.__stageMicMonitorStarted) return;
+    pc.__stageMicMonitorStarted = true;
+    const poll = async () => {
+      if (stageMicPc !== pc) return;
+      const now = Date.now();
+      const track = stageMicRemoteAudio.stream &&
+        stageMicRemoteAudio.stream.getAudioTracks().find(t => t.readyState === 'live');
+      let health;
+      try {
+        const stats = await pc.getStats();
+        let audioStats = null;
+        stats.forEach(report => {
+          if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+            audioStats = report;
+          }
+        });
+        if (audioStats) {
+          const sampleCountAvailable = Number.isFinite(audioStats.totalSamplesReceived);
+          const current = {
+            bytes: Number(audioStats.bytesReceived) || 0,
+            packets: Number(audioStats.packetsReceived) || 0,
+            samples: sampleCountAvailable ? Number(audioStats.totalSamplesReceived) : 0,
+            samplesAvailable: sampleCountAvailable
+          };
+          const previous = pc.__stageMicCounters;
+          const healthHelper = window.ZionCastRecordingHealth;
+          const progressed = healthHelper && healthHelper.audioCountersProgressed
+            ? healthHelper.audioCountersProgressed(previous, current)
+            : (previous
+              ? current.bytes > previous.bytes || current.packets > previous.packets || current.samples > previous.samples
+              : current.bytes > 0 || current.packets > 0 || current.samples > 0);
+          if (progressed) pc.__stageMicLastSampleAt = now;
+          pc.__stageMicCounters = current;
+        }
+      } catch (err) {
+        console.warn('[Stage Mic Health Check]', err && err.message ? err.message : err);
+      }
+      if (stageMicPc !== pc) return;
+
+      const peerState = pc.iceConnectionState || pc.connectionState || 'new';
+      if (track && track.muted) pc.__stageMicMutedSince = pc.__stageMicMutedSince || now;
+      else pc.__stageMicMutedSince = 0;
+      const helper = window.ZionCastRecordingHealth;
+      health = helper ? helper.classifyStageMicHealth({
+        phoneConnected: stageMicPhoneConnected,
+        phoneStatus: stageMicPhoneStatus,
+        peerState,
+        track,
+        trackStartedAt: pc.__stageMicTrackStartedAt || now,
+        lastSampleAt: pc.__stageMicLastSampleAt || 0,
+        now,
+        timeoutMs: 30000
+      }) : 'checking';
+      if (helper && helper.resolveRecordingAudioHealth) {
+        health = helper.resolveRecordingAudioHealth(
+          health,
+          !!window.__zcTvRecordingActive && !!window.__zcStageMicAudioRequired,
+          !!window.__zcStageMicAudioAttached
+        );
+      }
+      updateStageMicHealthUI(health);
+
+      const mutedTooLong = !!(pc.__stageMicMutedSince && now - pc.__stageMicMutedSince >= 8000);
+      const sampleReference = pc.__stageMicLastSampleAt || pc.__stageMicTrackStartedAt || 0;
+      const samplesStalledTooLong = !!(sampleReference && now - sampleReference >= 30000);
+      const trackMissingTooLong = !track && pc.__stageMicTrackStartedAt && now - pc.__stageMicTrackStartedAt >= 10000;
+      const shouldRecover = health === 'reconnecting' ||
+          (health === 'interrupted' && stageMicPhoneStatus !== 'muted' && (mutedTooLong || samplesStalledTooLong)) ||
+          (health === 'track-unavailable' && trackMissingTooLong);
+      if (shouldRecover) {
+        if (stageMicReconnectAttempt > 0 && pc.__stageMicFailureLoggedForAttempt !== stageMicReconnectAttempt) {
+          pc.__stageMicFailureLoggedForAttempt = stageMicReconnectAttempt;
+          logStageMicDiagnostic('audio-restoration-failed', {
+            attempt: stageMicReconnectAttempt,
+            health
+          });
+        }
+        scheduleStageMicRecovery(pc, false);
+      } else if (health === 'receiving') {
+        stageMicReconnectAttempt = 0;
+      }
+      stageMicHealthTimer = setTimeout(poll, 2000);
+    };
+    poll();
+  }
+
+  async function startStageMicReceiver(forceRecovery = false) {
+    if (stageMicReconnectTimer) { clearTimeout(stageMicReconnectTimer); stageMicReconnectTimer = null; }
+    const currentTrack = stageMicRemoteAudio.stream &&
+      stageMicRemoteAudio.stream.getAudioTracks().find(t => t.readyState === 'live' && !t.muted);
+    if (stageMicPc) {
+      const peerState = stageMicPc.iceConnectionState || stageMicPc.connectionState;
+      const peerActive = peerState !== 'closed' && peerState !== 'failed' && peerState !== 'disconnected';
+      const peerAgeMs = Date.now() - (stageMicPc.__stageMicCreatedAt || 0);
+      if (currentTrack &&
+          (peerState === 'connected' || peerState === 'completed') &&
+          stageMicPc.__stageMicLastSampleAt &&
+          Date.now() - stageMicPc.__stageMicLastSampleAt < 30000) {
+        return;
+      }
+      if (!forceRecovery && peerActive &&
+          (stageMicPc.__stageMicOfferPending ||
+            ((peerState === 'new' || peerState === 'checking' || peerState === 'connecting') && peerAgeMs < 15000) ||
+            (!currentTrack && peerAgeMs < 10000))) {
+        return;
+      }
+    }
     stopStageMicReceiver();
     const pc = new RTCPeerConnection({ iceServers: [] });
     stageMicPc = pc;
+    pc.__stageMicCreatedAt = Date.now();
+    pc.__stageMicTrackStartedAt = Date.now();
     stageMicPendingIce = [];
     try { pc.addTransceiver('audio', { direction: 'recvonly' }); } catch (_) {}
 
     pc.ontrack = (ev) => {
       if (stageMicPc !== pc) return;
-      stageMicStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      if (!ev.track || ev.track.kind !== 'audio') return;
+      const health = window.ZionCastRecordingHealth;
+      if (!health || typeof health.syncRemoteAudioTrack !== 'function') {
+        console.error('[Stage Mic] Audio track handler is unavailable.');
+        return;
+      }
+      const previousTrack = stageMicRemoteAudio.track;
+      let result;
+      try {
+        result = health.syncRemoteAudioTrack(
+          stageMicRemoteAudio,
+          ev.track,
+          track => new MediaStream([track]),
+          stream => {
+            const el = document.createElement('audio');
+            el.autoplay = true;
+            el.playsInline = true;
+            el.muted = true;
+            el.srcObject = stream;
+            el.style.display = 'none';
+            document.body.appendChild(el);
+            return el;
+          }
+        );
+      } catch (err) {
+        logStageMicDiagnostic('remote-audio-track-attach-failed', {
+          errorName: err && err.name ? err.name : 'Error'
+        });
+        updateStageMicHealthUI('track-unavailable');
+        scheduleStageMicRecovery(pc, true);
+        return;
+      }
+      if (!result.changed) {
+        logStageMicDiagnostic('duplicate-remote-audio-track-ignored');
+        return;
+      }
+      pc.__stageMicTrackStartedAt = Date.now();
+      pc.__stageMicLastSampleAt = 0;
+      pc.__stageMicCounters = null;
+      logStageMicDiagnostic(result.action === 'replaced' ? 'remote-audio-track-replaced' : 'remote-audio-track-received', {
+        previousTrackState: previousTrack ? previousTrack.readyState : 'unavailable'
+      });
+      if (stageMicCurrentHealth !== 'checking') updateStageMicHealthUI('checking');
+      stageMicRemoteAudio.track.onmute = () => {
+        if (stageMicPc !== pc) return;
+        updateStageMicHealthUI(stageMicPhoneStatus === 'muted' ? 'muted' : 'interrupted');
+      };
+      stageMicRemoteAudio.track.onunmute = () => {
+        if (stageMicPc === pc) updateStageMicHealthUI('checking');
+      };
+      stageMicRemoteAudio.track.onended = () => {
+        if (stageMicPc !== pc) return;
+        updateStageMicHealthUI('track-unavailable');
+        scheduleStageMicRecovery(pc, true);
+      };
       // Keep a muted audio sink attached so Chromium continuously decodes the live Opus track for the recorder!
-      const el = document.createElement('audio');
-      el.autoplay = true;
-      el.playsInline = true;
-      el.muted = true;
-      el.srcObject = stageMicStream;
-      el.style.display = 'none';
-      document.body.appendChild(el);
-      el.play().catch(() => {});
-      stageMicAudioSink = el;
+      if (stageMicRemoteAudio.sink) stageMicRemoteAudio.sink.play().catch(() => {});
       updateStageMicStatusUI();
       // Auto-select Dedicated Stage Mic in the recorder dropdown if not currently recording
       const selAudio = document.getElementById('tv-rec-audio-source');
@@ -1916,6 +2200,7 @@
         selAudio.value = 'stage-mic';
       }
       showToast('🎙️ Dedicated Stage Mic Phone Connected! Camera operator voices will stay out of the recording.');
+      monitorStageMic(pc);
     };
 
     pc.onicecandidate = (ev) => {
@@ -1929,9 +2214,29 @@
       }
     };
 
+    pc.onconnectionstatechange = () => {
+      if (stageMicPc !== pc) return;
+      const connectionState = pc.iceConnectionState || pc.connectionState;
+      if (connectionState === 'connected' || connectionState === 'completed') {
+        logStageMicDiagnostic('peer-connected');
+      } else if (connectionState === 'disconnected' || connectionState === 'failed') {
+        logStageMicDiagnostic(connectionState === 'failed' ? 'peer-failed' : 'peer-disconnected');
+      }
+      if (connectionState === 'connected' || connectionState === 'completed') {
+        if (stageMicReconnectTimer) { clearTimeout(stageMicReconnectTimer); stageMicReconnectTimer = null; }
+      } else if (connectionState === 'failed' || connectionState === 'disconnected') {
+        updateStageMicHealthUI('reconnecting');
+        scheduleStageMicRecovery(pc, connectionState === 'failed');
+      }
+    };
+    monitorStageMic(pc);
+
+    pc.__stageMicOfferPending = true;
     try {
       const offer = await pc.createOffer({ offerToReceiveAudio: true });
+      if (stageMicPc !== pc) return;
       await pc.setLocalDescription(offer);
+      if (stageMicPc !== pc) return;
       await sendControlCamSignal({
         type: 'stage-mic-offer',
         targetRole: 'stage-mic',
@@ -1939,7 +2244,13 @@
         sdp: pc.localDescription
       });
     } catch (err) {
+      logStageMicDiagnostic('receiver-offer-failed', {
+        errorName: err && err.name ? err.name : 'Error'
+      });
       console.warn('[StageMic Offer Error]', err);
+      scheduleStageMicRecovery(pc, false);
+    } finally {
+      pc.__stageMicOfferPending = false;
     }
   }
 
@@ -2115,6 +2426,28 @@
           const msg = JSON.parse(ev.data);
           if (msg.type === 'wcam-sync' && Array.isArray(msg.cams)) {
             state.offlineWirelessCams = msg.cams;
+            const wasStageMicConnected = stageMicPhoneConnected;
+            const previousStageMicStatus = stageMicPhoneStatus;
+            stageMicPhoneConnected = !!msg.stageMic;
+            stageMicPhoneStatus = msg.stageMic && msg.stageMic.micStatus ? msg.stageMic.micStatus : 'checking';
+            if (!wasStageMicConnected && stageMicPhoneConnected) {
+              logStageMicDiagnostic('phone-connected');
+            } else if (wasStageMicConnected && !stageMicPhoneConnected) {
+              logStageMicDiagnostic('phone-disconnected');
+            } else if (stageMicPhoneConnected && previousStageMicStatus !== stageMicPhoneStatus) {
+              logStageMicDiagnostic('phone-status-changed', {
+                from: previousStageMicStatus,
+                to: stageMicPhoneStatus
+              });
+            }
+            updateStageMicStatusUI();
+            if (!stageMicPhoneConnected) {
+              if (stageMicPc) stopStageMicReceiver();
+              else updateStageMicHealthUI('phone-disconnected');
+            }
+            if ((stageMicPhoneStatus === 'permission-unavailable' || stageMicPhoneStatus === 'track-unavailable') && stageMicPc) {
+              stopStageMicReceiver();
+            }
             msg.cams.forEach(c => {
               startControlOfflineWcamPeer(c.slot);
               if (state.talkbackActive && talkbackStream && typeof startTalkbackPeerForSlot === 'function') {
@@ -2137,8 +2470,18 @@
             }
             renderSidebarCameraList();
             if (state.cameraDisplaySectionOpen) renderCameraDisplaySection();
-            if (msg.stageMic && (!stageMicPc || stageMicPc.connectionState === 'closed' || stageMicPc.connectionState === 'failed')) {
+            if (msg.stageMic && (stageMicPhoneStatus === 'ready' || stageMicPhoneStatus === 'checking') &&
+                (!stageMicPc || stageMicPc.connectionState === 'closed' || stageMicPc.connectionState === 'failed' || stageMicPc.connectionState === 'disconnected')) {
               startStageMicReceiver();
+            } else if (msg.stageMic && stageMicPhoneStatus !== 'ready' && stageMicPhoneStatus !== 'checking') {
+              const status = stageMicPhoneStatus === 'permission-unavailable'
+                ? 'permission-unavailable'
+                : (stageMicPhoneStatus === 'track-unavailable'
+                  ? 'track-unavailable'
+                  : (stageMicPhoneStatus === 'muted'
+                    ? 'muted'
+                    : (stageMicPhoneStatus === 'audio-context-suspended' ? 'audio-context-suspended' : 'interrupted')));
+              updateStageMicHealthUI(status);
             }
           } else if (msg.type === 'talkback-request' && msg.slot) {
             if (state.talkbackActive && talkbackStream && typeof startTalkbackPeerForSlot === 'function') {
@@ -2175,8 +2518,36 @@
           } else if (msg.type === 'cam-zoom' && msg.slot) {
             applyOfflineZoomToSlotTargets(String(msg.slot), msg.zoom);
           } else if (msg.type === 'stage-mic-joined') {
-            startStageMicReceiver();
+            const wasStageMicConnected = stageMicPhoneConnected;
+            const previousStageMicStatus = stageMicPhoneStatus;
+            stageMicPhoneConnected = true;
+            stageMicPhoneStatus = msg.mic && msg.mic.micStatus ? msg.mic.micStatus : 'checking';
+            if (!wasStageMicConnected) {
+              logStageMicDiagnostic('phone-connected');
+            } else if (previousStageMicStatus !== stageMicPhoneStatus) {
+              logStageMicDiagnostic('phone-status-changed', {
+                from: previousStageMicStatus,
+                to: stageMicPhoneStatus
+              });
+            }
+            updateStageMicStatusUI();
+            if (stageMicPhoneStatus === 'permission-unavailable' || stageMicPhoneStatus === 'track-unavailable') {
+              if (stageMicPc) stopStageMicReceiver();
+              updateStageMicHealthUI(stageMicPhoneStatus);
+            } else if (stageMicPhoneStatus === 'ready' || stageMicPhoneStatus === 'checking') {
+              startStageMicReceiver();
+            } else {
+              updateStageMicHealthUI(stageMicPhoneStatus === 'track-unavailable'
+                ? 'track-unavailable'
+                : (stageMicPhoneStatus === 'muted'
+                  ? 'muted'
+                  : (stageMicPhoneStatus === 'audio-context-suspended' ? 'audio-context-suspended' : 'interrupted')));
+            }
           } else if (msg.type === 'stage-mic-left') {
+            const wasStageMicConnected = stageMicPhoneConnected;
+            stageMicPhoneConnected = false;
+            stageMicPhoneStatus = 'checking';
+            if (wasStageMicConnected) logStageMicDiagnostic('phone-disconnected');
             stopStageMicReceiver();
             showToast('🎙️ Stage Mic Phone disconnected');
           } else if (msg.type === 'stage-mic-answer' && msg.sdp && stageMicPc) {
@@ -9565,6 +9936,7 @@
     const fileLabel = document.getElementById('tv-rec-filename');
     const timerEl = document.getElementById('tv-rec-timer');
     const sizeEl = document.getElementById('tv-rec-size');
+    const storageEl = document.getElementById('tv-rec-storage-status');
     const selQuality = document.getElementById('tv-rec-quality');
     const selAudio = document.getElementById('tv-rec-audio-source');
     const btnStart = document.getElementById('btn-tv-rec-start');
@@ -9583,8 +9955,11 @@
     let recAudioDest = null;
     let recCompressor = null;
     let recMicGainNode = null;
-    let recPhoneSourceNode = null;
-    let recPhoneActiveTrackId = '';
+    let recPhoneAudioBinding = { track: null, source: null };
+    let recPhoneAudioAttachFailureTrack = null;
+    let recPhoneAudioAttachFailureLogged = false;
+    let recPhoneAudioRetryAt = 0;
+    let recPhoneAudioRetryDelay = 500;
     let recPhoneSyncInterval = null;
     let isRecording = false;
     let isPaused = false;
@@ -9592,7 +9967,14 @@
     let lastTickTs = 0;
     let timerInterval = null;
     let chunkWriteChain = Promise.resolve();
+    let pendingChunkBytes = 0;
+    let chunkWriteFailure = null;
+    let stopPromise = null;
+    let isStartingRecording = false;
+    let mainFileStarted = false;
+    let expectedBytesForTenHours = 0;
     let currentFileName = '';
+    const maxPendingChunkBytes = 32 * 1024 * 1024;
 
     const fmtHms = (ms) => {
       const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -9608,6 +9990,20 @@
       if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
       return `${(n / (1024 * 1024)).toFixed(1)} MB`;
     };
+
+    function updateStorageStatus(availableBytes) {
+      if (!storageEl) return;
+      if (!Number.isFinite(availableBytes)) {
+        storageEl.textContent = 'Free disk space unavailable';
+        storageEl.style.color = '#94a3b8';
+        return;
+      }
+      const estimate = expectedBytesForTenHours
+        ? `; about ${fmtBytes(expectedBytesForTenHours)} estimated for 10 hours plus finalization`
+        : '';
+      storageEl.textContent = `${fmtBytes(availableBytes)} free on recording drive${estimate}`;
+      storageEl.style.color = availableBytes < Math.max(1024 * 1024 * 1024, expectedBytesForTenHours) ? '#fca5a5' : '#94a3b8';
+    }
 
     async function refreshAudioInputs() {
       if (!selAudio || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
@@ -9708,6 +10104,7 @@
       if (btnStop) btnStop.style.display = isRecording ? 'inline-flex' : 'none';
       if (selQuality) selQuality.disabled = isRecording;
       if (selAudio) selAudio.disabled = isRecording;
+      updateStageMicHealthUI(stageMicCurrentHealth);
     }
 
     let activeRecAudioChoice = 'stage-mic';
@@ -9715,7 +10112,8 @@
     function findLivePhoneCameraAudioTrack() {
       // Dedicated Stage Speaker Mic Phone mode: ONLY record the phone near the church speaker — 100% excludes camera operators!
       if (activeRecAudioChoice === 'stage-mic' || activeRecAudioChoice === 'stage-mic-and-mic') {
-        const sTrack = stageMicStream && stageMicStream.getAudioTracks().find(t => t.readyState === 'live');
+        const sTrack = stageMicRemoteAudio.stream &&
+          stageMicRemoteAudio.stream.getAudioTracks().find(t => t.readyState === 'live');
         return sTrack || null;
       }
       // Never record a phone whose operator is currently pressing the private Crew Intercom Mic button!
@@ -9750,30 +10148,94 @@
       }
       // 2. Auto-follow live phone camera service audio, skipping any phone whose operator is pressing private Crew Intercom Mic!
       const track = findLivePhoneCameraAudioTrack();
-      const nextId = track ? track.id : '';
-      if (nextId === recPhoneActiveTrackId) return;
-      if (recPhoneSourceNode) {
-        try { recPhoneSourceNode.disconnect(); } catch (_) {}
-        recPhoneSourceNode = null;
+      const helper = window.ZionCastRecordingHealth;
+      const previousTrack = recPhoneAudioBinding.track;
+      const stageMicSourceRequired = activeRecAudioChoice === 'stage-mic' || activeRecAudioChoice === 'stage-mic-and-mic';
+      if (previousTrack === track) {
+        if (stageMicSourceRequired) {
+          window.__zcStageMicAudioAttached = !!track && recPhoneAudioBinding.track === track;
+        }
+        return;
       }
-      recPhoneActiveTrackId = nextId;
-      if (track) {
-        try {
-          const singleStream = new MediaStream([track]);
-          recPhoneSourceNode = recAudioCtx.createMediaStreamSource(singleStream);
-          recPhoneSourceNode.connect(recCompressor || recAudioDest);
-        } catch (_) {}
+      if (track !== recPhoneAudioAttachFailureTrack) {
+        recPhoneAudioAttachFailureTrack = null;
+        recPhoneAudioAttachFailureLogged = false;
+        recPhoneAudioRetryAt = 0;
+        recPhoneAudioRetryDelay = 500;
+      } else if (Date.now() < recPhoneAudioRetryAt) {
+        if (stageMicSourceRequired) window.__zcStageMicAudioAttached = false;
+        return;
+      }
+      const recordingStageMic = window.__zcTvRecordingActive &&
+        stageMicSourceRequired;
+      let action = track ? (previousTrack ? 'replaced' : 'attached') : 'detached';
+      let attachErrorName;
+      try {
+        if (!helper || typeof helper.syncAudioTrackBinding !== 'function') {
+          throw new Error('Audio track binding helper is unavailable.');
+        }
+        const result = helper.syncAudioTrackBinding(
+          recPhoneAudioBinding,
+          track,
+          nextTrack => recAudioCtx.createMediaStreamSource(new MediaStream([nextTrack])),
+          recCompressor || recAudioDest
+        );
+        action = result.action;
+      } catch (err) {
+        action = 'attach-failed';
+        attachErrorName = err && err.name ? err.name : 'Error';
+        if (track) {
+          recPhoneAudioAttachFailureTrack = track;
+          recPhoneAudioRetryAt = Date.now() + recPhoneAudioRetryDelay;
+          recPhoneAudioRetryDelay = Math.min(8000, recPhoneAudioRetryDelay * 2);
+        }
+        if (!recPhoneAudioAttachFailureLogged) {
+          console.warn('[Recording Audio Source] Track attachment failed.');
+          recPhoneAudioAttachFailureLogged = true;
+        }
+      }
+      if (action === 'attached' || action === 'replaced') {
+        recPhoneAudioAttachFailureTrack = null;
+        recPhoneAudioAttachFailureLogged = false;
+        recPhoneAudioRetryAt = 0;
+        recPhoneAudioRetryDelay = 500;
+      } else if (!track) {
+        recPhoneAudioAttachFailureTrack = null;
+        recPhoneAudioAttachFailureLogged = false;
+        recPhoneAudioRetryAt = 0;
+        recPhoneAudioRetryDelay = 500;
+      }
+      if (stageMicSourceRequired) {
+        window.__zcStageMicAudioAttached = !!track && recPhoneAudioBinding.track === track;
+      }
+      if (recordingStageMic) {
+        console.info('[TV Recorder][Stage Mic Diagnostic]', JSON.stringify({
+          at: new Date().toISOString(),
+          event: `recording-audio-track-${action}`,
+          recordingActive: !!window.__zcTvRecordingActive,
+          recorderState: recorder ? recorder.state : 'unavailable',
+          previousTrackState: previousTrack ? previousTrack.readyState : 'unavailable',
+          trackState: track ? track.readyState : 'unavailable',
+          trackMuted: track ? !!track.muted : null,
+          sourceAttached: !!track && recPhoneAudioBinding.track === track,
+          ...(attachErrorName ? { errorName: attachErrorName } : {})
+        }));
       }
     }
 
     function cleanupStreams() {
       if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
       if (recPhoneSyncInterval) { clearInterval(recPhoneSyncInterval); recPhoneSyncInterval = null; }
-      if (recPhoneSourceNode) {
-        try { recPhoneSourceNode.disconnect(); } catch (_) {}
-        recPhoneSourceNode = null;
+      if (recPhoneAudioBinding.source) {
+        try { recPhoneAudioBinding.source.disconnect(); } catch (_) {}
       }
-      recPhoneActiveTrackId = '';
+      recPhoneAudioBinding = { track: null, source: null };
+      recPhoneAudioAttachFailureTrack = null;
+      recPhoneAudioAttachFailureLogged = false;
+      recPhoneAudioRetryAt = 0;
+      recPhoneAudioRetryDelay = 500;
+      window.__zcStageMicAudioAttached = false;
+      window.__zcStageMicAudioRequired = false;
       recMicGainNode = null;
       recCompressor = null;
       if (recAudioCtx) {
@@ -9792,7 +10254,8 @@
     }
 
     async function startRecording() {
-      if (isRecording || !window.zionApi || !window.zionApi.tvRecGetSource) return;
+      if (isRecording || isStartingRecording || !window.zionApi || !window.zionApi.tvRecGetSource) return;
+      isStartingRecording = true;
       if (btnStart) btnStart.disabled = true;
       try {
         const src = await window.zionApi.tvRecGetSource({
@@ -9810,9 +10273,12 @@
         const capW = is1080 ? 1920 : 1280;
         const capH = is1080 ? 1080 : 720;
         const videoBps = is1080 ? 6000000 : 3500000;
+        expectedBytesForTenHours = Math.ceil(((videoBps + 128000) * 36000 / 8) * 2.15);
 
         const mediaSrcType = src.mediaSource || 'tab';
         const audioChoice = selAudio ? selAudio.value : 'phone-auto';
+        window.__zcStageMicAudioRequired = audioChoice === 'stage-mic' || audioChoice === 'stage-mic-and-mic';
+        window.__zcStageMicAudioAttached = false;
         // Capture Live TV video (and only capture Live TV tab audio when NOT in exclusive Stage Mic Phone mode)
         try {
           captureVideoStream = await navigator.mediaDevices.getUserMedia({
@@ -9966,11 +10432,15 @@
           showToast(`⚠️ Could not create recording file: ${started && started.error ? started.error : 'Disk error'}`);
           return;
         }
+        mainFileStarted = true;
         currentFileName = started.fileName || (isNativeMp4 ? 'ZionCast-Service.mp4' : 'ZionCast-Service.webm');
         if (fileLabel) fileLabel.textContent = currentFileName;
         if (sizeEl) sizeEl.textContent = '0.0 MB saved';
+        updateStorageStatus(started.availableBytes);
 
         chunkWriteChain = Promise.resolve();
+        pendingChunkBytes = 0;
+        chunkWriteFailure = null;
         const recOpts = { videoBitsPerSecond: videoBps };
         if (chosenMime) recOpts.mimeType = chosenMime;
         if (audioIncluded) recOpts.audioBitsPerSecond = 128000;
@@ -9979,16 +10449,35 @@
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) {
             const blob = ev.data;
+            pendingChunkBytes += blob.size;
             chunkWriteChain = chunkWriteChain.then(async () => {
+              if (chunkWriteFailure) return;
               const ab = await blob.arrayBuffer();
               const res = await window.zionApi.tvRecChunk(new Uint8Array(ab));
+              if (!res || !res.ok) {
+                throw new Error(res && res.error ? res.error : 'Recording chunk could not be written.');
+              }
               if (res && typeof res.bytes === 'number' && sizeEl) {
                 sizeEl.textContent = `${fmtBytes(res.bytes)} saved`;
               }
-            }).catch(() => {});
+              if (res && Object.prototype.hasOwnProperty.call(res, 'availableBytes')) {
+                updateStorageStatus(res.availableBytes);
+              }
+            }).catch((err) => {
+              chunkWriteFailure = err instanceof Error ? err : new Error(String(err));
+              showToast(`⚠️ Recording storage/write failure: ${chunkWriteFailure.message}`);
+              if (isRecording && !stopPromise) stopRecording();
+            }).finally(() => {
+              pendingChunkBytes = Math.max(0, pendingChunkBytes - blob.size);
+            });
+            if (pendingChunkBytes > maxPendingChunkBytes && isRecording && !stopPromise) {
+              showToast('⚠️ Recording write backlog exceeded the safe memory limit; stopping to preserve the saved file.');
+              stopRecording();
+            }
           }
         };
-        recorder.onerror = () => {
+        recorder.onerror = (ev) => {
+          chunkWriteFailure = (ev && ev.error) || new Error('MediaRecorder reported an encoding error.');
           stopRecording();
         };
 
@@ -10032,52 +10521,117 @@
         syncRecUI();
         syncRemoteStatus();
         showToast(`⚠️ Recording failed: ${err && err.message ? err.message : err}`);
+        if (mainFileStarted && window.zionApi && window.zionApi.tvRecStop) {
+          try {
+            const partial = await window.zionApi.tvRecStop();
+            mainFileStarted = false;
+            if (partial && partial.fileName) {
+              showToast(`⚠️ Recording startup failed; partial file preserved: ${partial.fileName}`);
+            }
+          } catch (stopErr) {
+            console.error('[Recording Startup Cleanup]', stopErr);
+          }
+        }
       } finally {
+        isStartingRecording = false;
         if (btnStart) btnStart.disabled = false;
       }
     }
 
     async function stopRecording() {
+      if (stopPromise) return stopPromise;
       if (!isRecording && !recorder) return;
-      isRecording = false;
-      window.__zcTvRecordingActive = false;
-      window.__zcTvRecordingPaused = false;
-      syncControlWcamPeersForLiveState();
-      isPaused = false;
-      const activeRec = recorder;
-      recorder = null;
+      stopPromise = (async () => {
+        isRecording = false;
+        window.__zcTvRecordingActive = false;
+        window.__zcTvRecordingPaused = false;
+        syncControlWcamPeersForLiveState();
+        isPaused = false;
+        const activeRec = recorder;
+        recorder = null;
 
-      if (activeRec && activeRec.state !== 'inactive') {
-        await new Promise((resolve) => {
-          const done = () => resolve();
-          activeRec.addEventListener('stop', done, { once: true });
-          try { activeRec.stop(); } catch (_) { resolve(); }
-          setTimeout(resolve, 2500);
-        });
-      }
-      await chunkWriteChain;
-      cleanupStreams();
+        if (activeRec && activeRec.state !== 'inactive') {
+          await new Promise((resolve) => {
+            let timeout = null;
+            const finish = () => {
+              if (timeout) clearTimeout(timeout);
+              resolve();
+            };
+            activeRec.addEventListener('stop', finish, { once: true });
+            activeRec.addEventListener('error', finish, { once: true });
+            timeout = setTimeout(() => {
+              if (!chunkWriteFailure) chunkWriteFailure = new Error('Timed out waiting for the recorder to finalize its last chunk.');
+              finish();
+            }, 15000);
+            try { activeRec.stop(); } catch (err) {
+              if (!chunkWriteFailure) chunkWriteFailure = err;
+              finish();
+            }
+          });
+        }
+        await chunkWriteChain;
+        cleanupStreams();
 
-      if (fileLabel) {
-        fileLabel.textContent = 'Finalizing iOS-compatible MP4 (H.264/AAC)...';
+        if (fileLabel) fileLabel.textContent = 'Finalizing recording file…';
+        let saved = null;
+        if (window.zionApi && window.zionApi.tvRecStop) {
+          try {
+            saved = await window.zionApi.tvRecStop();
+            mainFileStarted = false;
+          } catch (err) {
+            saved = { ok: false, error: err && err.message ? err.message : String(err) };
+          }
+        }
+        elapsedMs = 0;
+        if (fileLabel) {
+          fileLabel.textContent = saved && saved.fileName
+            ? (saved.ok
+              ? `Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})${chunkWriteFailure ? ` — warning: ${chunkWriteFailure.message}` : ''}`
+              : `Partial recording preserved: ${saved.fileName} — ${saved.error || 'finalization failed'}`)
+            : 'Recording could not be finalized; check the recording folder.';
+        }
+        syncRecUI();
+        syncRemoteStatus();
+        await refreshRecentRecordings();
+        if (saved && saved.ok && saved.fileName) {
+          const tag = saved.transcoded ? ' (Converted to MP4)' : (saved.remuxed ? ' (MP4 iOS-Ready)' : '');
+          showToast(`✅ Service Recording Saved${tag}: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
+          if (chunkWriteFailure) {
+            showToast(`⚠️ Recording stopped with a recorder/write warning: ${chunkWriteFailure.message}`);
+          }
+        } else {
+          showToast(`⚠️ Recording was not finalized successfully: ${saved && saved.error ? saved.error : 'Check the preserved partial file.'}`);
+        }
+        return saved;
+      })();
+      try {
+        return await stopPromise;
+      } finally {
+        stopPromise = null;
       }
-      let saved = null;
-      if (window.zionApi && window.zionApi.tvRecStop) {
-        saved = await window.zionApi.tvRecStop();
-      }
-      elapsedMs = 0;
-      if (fileLabel) {
-        fileLabel.textContent = saved && saved.fileName
-          ? `Saved: ${saved.fileName} (${fmtBytes(saved.bytes)})`
-          : 'Streams directly to disk — safe for 3+ hour services';
-      }
-      syncRecUI();
-      syncRemoteStatus();
-      await refreshRecentRecordings();
-      if (saved && saved.ok && saved.fileName) {
-        const tag = saved.transcoded ? ' (Converted to MP4)' : (saved.remuxed ? ' (MP4 iOS-Ready)' : '');
-        showToast(`✅ Service Recording Saved${tag}: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
-      }
+    }
+
+    if (window.zionApi && window.zionApi.onTvRecShutdown) {
+      window.zionApi.onTvRecShutdown(async () => {
+        try {
+          const startupDeadline = Date.now() + 30000;
+          while (isStartingRecording && Date.now() < startupDeadline) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+          if (isStartingRecording) {
+            console.warn('[Recording Shutdown] Startup did not settle before the 30-second shutdown deadline.');
+          }
+          if (isRecording || recorder) await stopRecording();
+          else if (mainFileStarted && window.zionApi.tvRecStop) {
+            await window.zionApi.tvRecStop();
+            mainFileStarted = false;
+          }
+        } catch (err) {
+          console.error('[Recording Shutdown Finalization]', err);
+        } finally {
+          if (window.zionApi.tvRecShutdownReady) await window.zionApi.tvRecShutdownReady();
+        }
+      });
     }
 
     btnOpenModal.addEventListener('click', () => {
