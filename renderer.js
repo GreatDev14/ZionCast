@@ -1861,6 +1861,7 @@
   let stageMicPendingIce = [];
   let stageMicPhoneConnected = false;
   let stageMicPhoneStatus = 'checking';
+  let stageMicActivePubId = '';
   let stageMicHealthTimer = null;
   let stageMicReconnectTimer = null;
   let stageMicReconnectAttempt = 0;
@@ -2076,7 +2077,8 @@
         health = helper.resolveRecordingAudioHealth(
           health,
           !!window.__zcTvRecordingActive && !!window.__zcStageMicAudioRequired,
-          !!window.__zcStageMicAudioAttached
+          !!window.__zcStageMicAudioAttached,
+          window.__zcRecAudioCtxHealthy !== false
         );
       }
       updateStageMicHealthUI(health);
@@ -2105,30 +2107,39 @@
     poll();
   }
 
-  async function startStageMicReceiver(forceRecovery = false) {
+  async function startStageMicReceiver(forceRecovery = false, incomingPubId = '') {
     if (stageMicReconnectTimer) { clearTimeout(stageMicReconnectTimer); stageMicReconnectTimer = null; }
+    const nextPubId = incomingPubId || stageMicActivePubId || '';
     const currentTrack = stageMicRemoteAudio.stream &&
       stageMicRemoteAudio.stream.getAudioTracks().find(t => t.readyState === 'live' && !t.muted);
     if (stageMicPc) {
       const peerState = stageMicPc.iceConnectionState || stageMicPc.connectionState;
-      const peerActive = peerState !== 'closed' && peerState !== 'failed' && peerState !== 'disconnected';
       const peerAgeMs = Date.now() - (stageMicPc.__stageMicCreatedAt || 0);
-      if (currentTrack &&
-          (peerState === 'connected' || peerState === 'completed') &&
-          stageMicPc.__stageMicLastSampleAt &&
-          Date.now() - stageMicPc.__stageMicLastSampleAt < 30000) {
-        return;
-      }
-      if (!forceRecovery && peerActive &&
-          (stageMicPc.__stageMicOfferPending ||
-            ((peerState === 'new' || peerState === 'checking' || peerState === 'connecting') && peerAgeMs < 15000) ||
-            (!currentTrack && peerAgeMs < 10000))) {
-        return;
+      const helper = window.ZionCastRecordingHealth;
+      const shouldReplace = helper && typeof helper.shouldReplaceStageMicPeer === 'function'
+        ? helper.shouldReplaceStageMicPeer({
+            hasExistingPeer: true,
+            forceRecovery,
+            currentPubId: stageMicPc.__stageMicPubId || '',
+            nextPubId,
+            peerState,
+            hasLiveUnmutedTrack: !!currentTrack,
+            lastSampleAt: stageMicPc.__stageMicLastSampleAt || 0,
+            now: Date.now(),
+            sampleTimeoutMs: 30000,
+            peerAgeMs,
+            offerPending: !!stageMicPc.__stageMicOfferPending
+          })
+        : true;
+      if (!shouldReplace) return;
+      if (nextPubId && stageMicPc.__stageMicPubId && nextPubId !== stageMicPc.__stageMicPubId) {
+        logStageMicDiagnostic('phone-publisher-replaced');
       }
     }
     stopStageMicReceiver();
     const pc = new RTCPeerConnection({ iceServers: [] });
     stageMicPc = pc;
+    pc.__stageMicPubId = nextPubId;
     pc.__stageMicCreatedAt = Date.now();
     pc.__stageMicTrackStartedAt = Date.now();
     stageMicPendingIce = [];
@@ -2430,6 +2441,7 @@
             const previousStageMicStatus = stageMicPhoneStatus;
             stageMicPhoneConnected = !!msg.stageMic;
             stageMicPhoneStatus = msg.stageMic && msg.stageMic.micStatus ? msg.stageMic.micStatus : 'checking';
+            stageMicActivePubId = msg.stageMic && msg.stageMic.pubId ? String(msg.stageMic.pubId) : '';
             if (!wasStageMicConnected && stageMicPhoneConnected) {
               logStageMicDiagnostic('phone-connected');
             } else if (wasStageMicConnected && !stageMicPhoneConnected) {
@@ -2471,8 +2483,9 @@
             renderSidebarCameraList();
             if (state.cameraDisplaySectionOpen) renderCameraDisplaySection();
             if (msg.stageMic && (stageMicPhoneStatus === 'ready' || stageMicPhoneStatus === 'checking') &&
-                (!stageMicPc || stageMicPc.connectionState === 'closed' || stageMicPc.connectionState === 'failed' || stageMicPc.connectionState === 'disconnected')) {
-              startStageMicReceiver();
+                (!stageMicPc || stageMicPc.connectionState === 'closed' || stageMicPc.connectionState === 'failed' || stageMicPc.connectionState === 'disconnected' ||
+                  (stageMicActivePubId && stageMicPc.__stageMicPubId && stageMicActivePubId !== stageMicPc.__stageMicPubId))) {
+              startStageMicReceiver(false, stageMicActivePubId);
             } else if (msg.stageMic && stageMicPhoneStatus !== 'ready' && stageMicPhoneStatus !== 'checking') {
               const status = stageMicPhoneStatus === 'permission-unavailable'
                 ? 'permission-unavailable'
@@ -2520,8 +2533,10 @@
           } else if (msg.type === 'stage-mic-joined') {
             const wasStageMicConnected = stageMicPhoneConnected;
             const previousStageMicStatus = stageMicPhoneStatus;
+            const incomingPubId = msg.mic && msg.mic.pubId ? String(msg.mic.pubId) : '';
             stageMicPhoneConnected = true;
             stageMicPhoneStatus = msg.mic && msg.mic.micStatus ? msg.mic.micStatus : 'checking';
+            if (incomingPubId) stageMicActivePubId = incomingPubId;
             if (!wasStageMicConnected) {
               logStageMicDiagnostic('phone-connected');
             } else if (previousStageMicStatus !== stageMicPhoneStatus) {
@@ -2535,7 +2550,7 @@
               if (stageMicPc) stopStageMicReceiver();
               updateStageMicHealthUI(stageMicPhoneStatus);
             } else if (stageMicPhoneStatus === 'ready' || stageMicPhoneStatus === 'checking') {
-              startStageMicReceiver();
+              startStageMicReceiver(false, incomingPubId);
             } else {
               updateStageMicHealthUI(stageMicPhoneStatus === 'track-unavailable'
                 ? 'track-unavailable'
@@ -2547,6 +2562,7 @@
             const wasStageMicConnected = stageMicPhoneConnected;
             stageMicPhoneConnected = false;
             stageMicPhoneStatus = 'checking';
+            stageMicActivePubId = '';
             if (wasStageMicConnected) logStageMicDiagnostic('phone-disconnected');
             stopStageMicReceiver();
             showToast('🎙️ Stage Mic Phone disconnected');
@@ -9937,6 +9953,10 @@
     const timerEl = document.getElementById('tv-rec-timer');
     const sizeEl = document.getElementById('tv-rec-size');
     const storageEl = document.getElementById('tv-rec-storage-status');
+    const headerDiskAlert = document.getElementById('tv-rec-disk-alert');
+    const finalizingBar = document.getElementById('tv-rec-finalizing-bar');
+    const finalizingText = document.getElementById('tv-rec-finalizing-text');
+    const btnSkipMp4 = document.getElementById('btn-tv-rec-skip-mp4');
     const selQuality = document.getElementById('tv-rec-quality');
     const selAudio = document.getElementById('tv-rec-audio-source');
     const btnStart = document.getElementById('btn-tv-rec-start');
@@ -9952,6 +9972,8 @@
     let captureVideoStream = null;
     let captureAudioStream = null;
     let recAudioCtx = null;
+    let recAudioCtxMonitor = null;
+    let recAudioCtxToastShown = false;
     let recAudioDest = null;
     let recCompressor = null;
     let recMicGainNode = null;
@@ -9963,6 +9985,7 @@
     let recPhoneSyncInterval = null;
     let isRecording = false;
     let isPaused = false;
+    let isFinalizing = false;
     let elapsedMs = 0;
     let lastTickTs = 0;
     let timerInterval = null;
@@ -9973,6 +9996,9 @@
     let isStartingRecording = false;
     let mainFileStarted = false;
     let expectedBytesForTenHours = 0;
+    let recordedBytesTotal = 0;
+    let lastDiskWarningLevel = 'ok';
+    let lastDiskToastAt = 0;
     let currentFileName = '';
     const maxPendingChunkBytes = 32 * 1024 * 1024;
 
@@ -9991,18 +10017,54 @@
       return `${(n / (1024 * 1024)).toFixed(1)} MB`;
     };
 
-    function updateStorageStatus(availableBytes) {
-      if (!storageEl) return;
-      if (!Number.isFinite(availableBytes)) {
-        storageEl.textContent = 'Free disk space unavailable';
-        storageEl.style.color = '#94a3b8';
-        return;
+    function updateStorageStatus(availableBytes, opts = {}) {
+      const helper = window.ZionCastRecordingHealth;
+      const diskEval = helper && typeof helper.evaluateDiskSpace === 'function'
+        ? helper.evaluateDiskSpace({
+            availableBytes,
+            expectedBytesForTenHours,
+            currentRecordedBytes: recordedBytesTotal,
+            isFinalizing: !!opts.isFinalizing
+          })
+        : { level: 'unavailable', low: false, critical: false, canFinalizeSafely: true };
+
+      if (storageEl) {
+        if (!Number.isFinite(availableBytes)) {
+          storageEl.textContent = 'Free disk space unavailable';
+          storageEl.style.color = '#94a3b8';
+        } else {
+          const estimate = expectedBytesForTenHours
+            ? `; about ${fmtBytes(expectedBytesForTenHours)} estimated for 10 hours plus finalization`
+            : '';
+          const suffix = diskEval.critical
+            ? ' — CRITICAL: free up space or stop soon'
+            : (diskEval.low ? ' — low space for long recording/finalization' : '');
+          storageEl.textContent = `${fmtBytes(availableBytes)} free on recording drive${estimate}${suffix}`;
+          storageEl.style.color = diskEval.critical ? '#f87171' : (diskEval.low ? '#fcd34d' : '#94a3b8');
+        }
       }
-      const estimate = expectedBytesForTenHours
-        ? `; about ${fmtBytes(expectedBytesForTenHours)} estimated for 10 hours plus finalization`
-        : '';
-      storageEl.textContent = `${fmtBytes(availableBytes)} free on recording drive${estimate}`;
-      storageEl.style.color = availableBytes < Math.max(1024 * 1024 * 1024, expectedBytesForTenHours) ? '#fca5a5' : '#94a3b8';
+
+      const showHeaderBadge = (isRecording || isFinalizing) && (diskEval.low || diskEval.critical);
+      if (headerDiskAlert) {
+        headerDiskAlert.style.display = showHeaderBadge ? 'inline' : 'none';
+        headerDiskAlert.textContent = diskEval.critical ? '⚠ DISK CRITICALLY LOW' : '⚠ LOW DISK';
+        headerDiskAlert.style.color = diskEval.critical ? '#fca5a5' : '#fcd34d';
+      }
+
+      if (showHeaderBadge) {
+        const now = Date.now();
+        const escalated = (diskEval.level === 'critical' && lastDiskWarningLevel !== 'critical') ||
+          (diskEval.level === 'low' && lastDiskWarningLevel === 'ok');
+        const cooldownMs = diskEval.critical ? 60000 : 300000;
+        if (escalated || (now - lastDiskToastAt >= cooldownMs)) {
+          lastDiskToastAt = now;
+          const freeText = Number.isFinite(availableBytes) ? fmtBytes(availableBytes) : 'low';
+          showToast(diskEval.critical
+            ? `⚠️ Recording drive critically low (${freeText} free). Stop soon to preserve space for MP4 finalization.`
+            : `⚠️ Low disk space on recording drive (${freeText} free, including MP4 finalization space).`);
+        }
+      }
+      lastDiskWarningLevel = diskEval.level;
     }
 
     async function refreshAudioInputs() {
@@ -10138,6 +10200,9 @@
 
     function syncPhoneCameraAudioIntoMixer() {
       if (!recAudioCtx || !recAudioDest) return;
+      if (recAudioCtxMonitor && isRecording) {
+        recAudioCtxMonitor.check();
+      }
       // STRICT INTERCOM ISOLATION:
       // 1. If Director Talkback Mic is active, mute Laptop/Mixer mic input so Director <-> Crew talk is NEVER recorded!
       if (recMicGainNode) {
@@ -10236,6 +10301,12 @@
       recPhoneAudioRetryDelay = 500;
       window.__zcStageMicAudioAttached = false;
       window.__zcStageMicAudioRequired = false;
+      window.__zcRecAudioCtxHealthy = true;
+      recAudioCtxToastShown = false;
+      if (recAudioCtxMonitor) {
+        try { recAudioCtxMonitor.stop(); } catch (_) {}
+        recAudioCtxMonitor = null;
+      }
       recMicGainNode = null;
       recCompressor = null;
       if (recAudioCtx) {
@@ -10325,6 +10396,32 @@
             recAudioCtx = new AudioCtx();
             if (recAudioCtx.state === 'suspended') await recAudioCtx.resume().catch(() => {});
             recAudioDest = recAudioCtx.createMediaStreamDestination();
+            window.__zcRecAudioCtxHealthy = recAudioCtx.state === 'running';
+            recAudioCtxToastShown = false;
+            const healthHelper = window.ZionCastRecordingHealth;
+            if (healthHelper && typeof healthHelper.createAudioContextMonitor === 'function') {
+              recAudioCtxMonitor = healthHelper.createAudioContextMonitor({
+                audioCtx: recAudioCtx,
+                destination: recAudioDest,
+                onStateChange: (info) => {
+                  window.__zcRecAudioCtxHealthy = !!info.healthy;
+                  if (isRecording) {
+                    if (!info.healthy && info.status !== 'recovering') {
+                      if (!recAudioCtxToastShown) {
+                        recAudioCtxToastShown = true;
+                        showToast('⚠️ Recording audio mixer was suspended by the system. Video continues; attempting audio recovery.');
+                      }
+                      updateStageMicHealthUI('audio-context-suspended');
+                    } else if (info.healthy) {
+                      recAudioCtxToastShown = false;
+                      if (stageMicCurrentHealth === 'audio-context-suspended' && !window.__zcStageMicAudioRequired) {
+                        updateStageMicHealthUI('receiving');
+                      }
+                    }
+                  }
+                }
+              });
+            }
             // Broadcast dynamics compressor keeps loud praise + pastor preaching + TV videos smooth and distortion-free
             recCompressor = recAudioCtx.createDynamicsCompressor();
             recCompressor.threshold.value = -16;
@@ -10433,6 +10530,9 @@
           return;
         }
         mainFileStarted = true;
+        recordedBytesTotal = 0;
+        lastDiskWarningLevel = 'ok';
+        lastDiskToastAt = 0;
         currentFileName = started.fileName || (isNativeMp4 ? 'ZionCast-Service.mp4' : 'ZionCast-Service.webm');
         if (fileLabel) fileLabel.textContent = currentFileName;
         if (sizeEl) sizeEl.textContent = '0.0 MB saved';
@@ -10457,8 +10557,9 @@
               if (!res || !res.ok) {
                 throw new Error(res && res.error ? res.error : 'Recording chunk could not be written.');
               }
-              if (res && typeof res.bytes === 'number' && sizeEl) {
-                sizeEl.textContent = `${fmtBytes(res.bytes)} saved`;
+              if (res && typeof res.bytes === 'number') {
+                recordedBytesTotal = res.bytes;
+                if (sizeEl) sizeEl.textContent = `${fmtBytes(res.bytes)} saved`;
               }
               if (res && Object.prototype.hasOwnProperty.call(res, 'availableBytes')) {
                 updateStorageStatus(res.availableBytes);
@@ -10572,7 +10673,11 @@
         await chunkWriteChain;
         cleanupStreams();
 
+        isFinalizing = true;
         if (fileLabel) fileLabel.textContent = 'Finalizing recording file…';
+        if (finalizingBar) finalizingBar.style.display = 'flex';
+        if (finalizingText) finalizingText.textContent = 'Finalizing recording file…';
+        if (btnSkipMp4) btnSkipMp4.disabled = false;
         let saved = null;
         if (window.zionApi && window.zionApi.tvRecStop) {
           try {
@@ -10582,6 +10687,9 @@
             saved = { ok: false, error: err && err.message ? err.message : String(err) };
           }
         }
+        isFinalizing = false;
+        if (finalizingBar) finalizingBar.style.display = 'none';
+        if (headerDiskAlert) headerDiskAlert.style.display = 'none';
         elapsedMs = 0;
         if (fileLabel) {
           fileLabel.textContent = saved && saved.fileName
@@ -10596,6 +10704,9 @@
         if (saved && saved.ok && saved.fileName) {
           const tag = saved.transcoded ? ' (Converted to MP4)' : (saved.remuxed ? ' (MP4 iOS-Ready)' : '');
           showToast(`✅ Service Recording Saved${tag}: ${saved.fileName} (${fmtBytes(saved.bytes)})`);
+          if (saved.warning) {
+            showToast(`⚠️ ${saved.warning}`);
+          }
           if (chunkWriteFailure) {
             showToast(`⚠️ Recording stopped with a recorder/write warning: ${chunkWriteFailure.message}`);
           }
@@ -10609,6 +10720,35 @@
       } finally {
         stopPromise = null;
       }
+    }
+
+    if (window.zionApi && window.zionApi.onTvRecFinalizationProgress) {
+      window.zionApi.onTvRecFinalizationProgress((progress) => {
+        if (!progress || !progress.active) {
+          if (finalizingBar) finalizingBar.style.display = 'none';
+          return;
+        }
+        isFinalizing = true;
+        if (finalizingBar) finalizingBar.style.display = 'flex';
+        const pct = Number.isFinite(progress.percent) ? ` ${progress.percent}%` : '';
+        const spd = progress.speed ? ` (${progress.speed})` : '';
+        const msg = `${progress.label || 'Finalizing MP4…'}${pct}${spd}`;
+        if (finalizingText) finalizingText.textContent = msg;
+        if (fileLabel) fileLabel.textContent = msg;
+        if (headerLabel && !isRecording) headerLabel.textContent = `SAVING${pct}`;
+        if (Object.prototype.hasOwnProperty.call(progress, 'availableBytes')) {
+          updateStorageStatus(progress.availableBytes, { isFinalizing: true });
+        }
+      });
+    }
+    if (btnSkipMp4) {
+      btnSkipMp4.addEventListener('click', async () => {
+        btnSkipMp4.disabled = true;
+        if (finalizingText) finalizingText.textContent = 'Stopping MP4 conversion and preserving original file…';
+        if (window.zionApi && window.zionApi.tvRecCancelFinalization) {
+          try { await window.zionApi.tvRecCancelFinalization(); } catch (_) {}
+        }
+      });
     }
 
     if (window.zionApi && window.zionApi.onTvRecShutdown) {

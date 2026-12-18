@@ -4,7 +4,10 @@ const fs = require('fs');
 const https = require('https');
 const { spawn } = require('child_process');
 const remoteServer = require('./remote-server.js');
-const { createSerializedChunkWriter } = require('./recording-health.js');
+const {
+  createRecordingFinalizationCoordinator,
+  createSerializedChunkWriter
+} = require('./recording-health.js');
 
 // Ensure high-performance GPU acceleration & zero background throttling
 if (app && app.commandLine) app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -122,10 +125,19 @@ function createControlWindow() {
   });
 
   controlWindow.on('close', (event) => {
-    if ((!tvRecStream && !tvRecFinalizing) || tvRecShutdownReady) return;
+    const finalizing = tvRecFinalizer.isFinalizing();
+    if ((!tvRecStream && !finalizing) || tvRecShutdownReady) return;
     event.preventDefault();
-    if (tvRecShutdownRequested) return;
+    if (tvRecShutdownRequested) {
+      if (finalizing) {
+        cancelActiveTvRecFinalization('app-shutdown');
+      }
+      return;
+    }
     tvRecShutdownRequested = true;
+    if (finalizing && !tvRecStream) {
+      cancelActiveTvRecFinalization('app-shutdown');
+    }
     controlWindow.webContents.send('tv-rec-shutdown');
   });
 
@@ -1310,9 +1322,29 @@ let tvRecStartedAt = 0;
 let tvRecWriter = null;
 let tvRecLastStorageCheckAt = 0;
 let tvRecLastFreeBytes = null;
-let tvRecFinalizing = false;
 let tvRecShutdownRequested = false;
 let tvRecShutdownReady = false;
+
+function sendTvRecFinalizationProgress(payload) {
+  if (controlWindow && !controlWindow.isDestroyed() && controlWindow.webContents) {
+    try {
+      controlWindow.webContents.send('tv-rec-finalization-progress', payload);
+    } catch (_) {}
+  }
+}
+
+const tvRecFinalizer = createRecordingFinalizationCoordinator({
+  fs,
+  path,
+  spawn,
+  resolveFfmpegBinary,
+  getFreeBytes: getTvRecFreeBytes,
+  onProgress: sendTvRecFinalizationProgress
+});
+
+function cancelActiveTvRecFinalization(reason = 'user-cancelled') {
+  return tvRecFinalizer.cancel(reason);
+}
 
 function getTvRecordingsDir() {
   let baseDir = '';
@@ -1354,155 +1386,8 @@ function resolveFfmpegBinary() {
   return 'ffmpeg';
 }
 
-function runFfmpeg(ffmpegBin, args) {
-  return new Promise((resolve) => {
-    let stderr = '';
-    let child = null;
-    try {
-      child = spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    } catch (err) {
-      return resolve({ ok: false, code: -1, stderr: err && err.message ? err.message : String(err) });
-    }
-    if (child.stderr) {
-      child.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
-        if (stderr.length > 6000) stderr = stderr.slice(-4000);
-      });
-    }
-    child.on('error', (err) => {
-      resolve({ ok: false, code: -1, stderr: err && err.message ? err.message : String(err) });
-    });
-    child.on('close', (code) => {
-      resolve({ ok: code === 0, code: typeof code === 'number' ? code : -1, stderr });
-    });
-  });
-}
-
-async function ensureIosCompatibleMp4(inputPath, recordedMime = '', hasAudio = true) {
-  if (!inputPath || !fs.existsSync(inputPath)) {
-    return { ok: false, filePath: inputPath, fileName: path.basename(inputPath || ''), bytes: 0 };
-  }
-  const origBytes = (() => { try { return fs.statSync(inputPath).size; } catch (_) { return 0; } })();
-  if (origBytes <= 0) {
-    return { ok: true, filePath: inputPath, fileName: path.basename(inputPath), bytes: 0 };
-  }
-
-  const ffmpegBin = resolveFfmpegBinary();
-  const dir = path.dirname(inputPath);
-  const baseNoExt = path.basename(inputPath).replace(/\.[^.]+$/, '');
-  const finalMp4Name = `${baseNoExt}.mp4`;
-  const finalMp4Path = path.join(dir, finalMp4Name);
-  const tempOutPath = path.join(dir, `${baseNoExt}.ios-tmp.mp4`);
-
-  const mimeLower = String(recordedMime || '').toLowerCase();
-  const isNativeAvcVideo = (mimeLower.includes('avc1') || mimeLower.includes('h264'));
-  const isNativeAacAudio = (!hasAudio || mimeLower.includes('mp4a') || mimeLower.includes('aac'));
-  const isNativeAvcAacMp4 = inputPath.toLowerCase().endsWith('.mp4') && isNativeAvcVideo && isNativeAacAudio;
-
-  const cleanupTemp = () => {
-    try { if (fs.existsSync(tempOutPath)) fs.unlinkSync(tempOutPath); } catch (_) {}
-  };
-
-  // 1. Ultra-fast remux if already H.264 (avc1) + AAC MP4: converts Chromium fMP4 into faststart MP4 in ~1 sec
-  if (isNativeAvcAacMp4) {
-    cleanupTemp();
-    const remuxArgs = [
-      '-y', '-i', inputPath,
-      '-map', '0:v:0',
-      '-map', '0:a?',
-      '-c', 'copy',
-      '-tag:v', 'avc1',
-      '-movflags', '+faststart',
-      tempOutPath
-    ];
-    const remuxRes = await runFfmpeg(ffmpegBin, remuxArgs);
-    if (remuxRes.ok && fs.existsSync(tempOutPath)) {
-      const outSize = fs.statSync(tempOutPath).size;
-      if (outSize > 0) {
-        try {
-          fs.unlinkSync(inputPath);
-          fs.renameSync(tempOutPath, finalMp4Path);
-          return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: true, transcoded: false, format: 'mp4' };
-        } catch (_) {}
-      }
-    }
-    cleanupTemp();
-  }
-
-  // 1b. Fast audio-only AAC transcode if video is ALREADY H.264 (e.g. h264+opus WebM/MP4) — finishes a 2-hr service in ~3 sec!
-  if (isNativeAvcVideo && hasAudio && !isNativeAacAudio) {
-    cleanupTemp();
-    const fastAudioArgs = [
-      '-y', '-i', inputPath,
-      '-map', '0:v:0',
-      '-map', '0:a?',
-      '-c:v', 'copy',
-      '-tag:v', 'avc1',
-      '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000',
-      '-movflags', '+faststart',
-      tempOutPath
-    ];
-    const fastRes = await runFfmpeg(ffmpegBin, fastAudioArgs);
-    if (fastRes.ok && fs.existsSync(tempOutPath)) {
-      const outSize = fs.statSync(tempOutPath).size;
-      if (outSize > 0) {
-        try {
-          if (fs.existsSync(finalMp4Path) && finalMp4Path !== inputPath) {
-            try { fs.unlinkSync(finalMp4Path); } catch (_) {}
-          }
-          try { fs.unlinkSync(inputPath); } catch (_) {}
-          fs.renameSync(tempOutPath, finalMp4Path);
-          return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: true, transcoded: false, format: 'mp4' };
-        } catch (_) {}
-      }
-    }
-    cleanupTemp();
-  }
-
-  // 2. Full iOS-compatible H.264 (avc1) + yuv420p + AAC + faststart transcode (handles .webm fallback or non-avc1 MP4)
-  cleanupTemp();
-  const transcodeArgs = [
-    '-y', '-i', inputPath,
-    '-map', '0:v:0',
-    '-map', '0:a?',
-    '-c:v', 'libx264',
-    '-profile:v', 'high',
-    '-level', '4.1',
-    '-preset', 'veryfast',
-    '-crf', '23',
-    '-pix_fmt', 'yuv420p',
-    '-tag:v', 'avc1',
-    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'] : ['-an']),
-    '-movflags', '+faststart',
-    tempOutPath
-  ];
-  const txRes = await runFfmpeg(ffmpegBin, transcodeArgs);
-  if (txRes.ok && fs.existsSync(tempOutPath)) {
-    const outSize = fs.statSync(tempOutPath).size;
-    if (outSize > 0) {
-      try {
-        if (fs.existsSync(finalMp4Path) && finalMp4Path !== inputPath) {
-          try { fs.unlinkSync(finalMp4Path); } catch (_) {}
-        }
-        try { fs.unlinkSync(inputPath); } catch (_) {}
-        fs.renameSync(tempOutPath, finalMp4Path);
-        return { ok: true, filePath: finalMp4Path, fileName: finalMp4Name, bytes: outSize, remuxed: false, transcoded: true, format: 'mp4' };
-      } catch (_) {}
-    }
-  }
-
-  // 3. Safe fallback: never lose the recording if ffmpeg is missing or fails
-  cleanupTemp();
-  return {
-    ok: true,
-    filePath: inputPath,
-    fileName: path.basename(inputPath),
-    bytes: origBytes,
-    remuxed: false,
-    transcoded: false,
-    format: path.extname(inputPath).replace(/^\./, '').toLowerCase() || 'webm',
-    warning: txRes.stderr ? 'Saved in original format (MP4 conversion failed)' : 'Saved in original format'
-  };
+function ensureIosCompatibleMp4(inputPath, recordedMime = '', hasAudio = true, opts = {}) {
+  return tvRecFinalizer.finalizeFile(inputPath, recordedMime, hasAudio, opts);
 }
 
 function finalizeTvRecStreamSync() {
@@ -1514,20 +1399,31 @@ function finalizeTvRecStreamSync() {
 }
 
 app.on('before-quit', (event) => {
-  if ((!tvRecStream && !tvRecFinalizing) || tvRecShutdownReady) {
+  const finalizing = tvRecFinalizer.isFinalizing();
+  if ((!tvRecStream && !finalizing) || tvRecShutdownReady) {
+    cancelActiveTvRecFinalization('app-quit');
     finalizeTvRecStreamSync();
     return;
   }
   event.preventDefault();
-  if (tvRecShutdownRequested) return;
+  if (tvRecShutdownRequested) {
+    if (finalizing) {
+      cancelActiveTvRecFinalization('app-shutdown');
+    }
+    return;
+  }
   tvRecShutdownRequested = true;
+  if (finalizing && !tvRecStream) {
+    cancelActiveTvRecFinalization('app-shutdown');
+  }
   if (controlWindow && !controlWindow.isDestroyed()) {
     controlWindow.webContents.send('tv-rec-shutdown');
     return;
   }
-  if (tvRecFinalizing) {
+  if (finalizing) {
+    cancelActiveTvRecFinalization('app-shutdown');
     const waitForFinalization = () => {
-      if (tvRecFinalizing || tvRecStream) {
+      if (tvRecFinalizer.isFinalizing() || tvRecStream) {
         setTimeout(waitForFinalization, 250);
         return;
       }
@@ -1546,9 +1442,18 @@ app.on('before-quit', (event) => {
   });
 });
 
+app.on('will-quit', () => {
+  cancelActiveTvRecFinalization('app-quit');
+});
+
+ipcMain.handle('tv-rec-cancel-finalization', async () => {
+  const cancelled = cancelActiveTvRecFinalization('user-cancelled');
+  return { ok: true, cancelled };
+});
+
 ipcMain.handle('tv-rec-shutdown-ready', async () => {
   if (!tvRecShutdownRequested) return { ok: false };
-  while (tvRecFinalizing) {
+  while (tvRecFinalizer.isFinalizing()) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   if (tvRecWriter) {
@@ -1599,7 +1504,7 @@ ipcMain.handle('tv-rec-get-source', async (event, opts = {}) => {
 
 ipcMain.handle('tv-rec-start', async (_event, opts = {}) => {
   try {
-    if (tvRecStream || tvRecFinalizing) return { ok: false, error: 'A recording is already active or being finalized.' };
+    if (tvRecStream || tvRecFinalizer.isFinalizing()) return { ok: false, error: 'A recording is already active or being finalized.' };
     const recordingsDir = getTvRecordingsDir();
     const now = new Date();
     const pad2 = n => String(n).padStart(2, '0');
@@ -1672,51 +1577,30 @@ ipcMain.handle('tv-rec-chunk', async (_event, chunkData) => {
 });
 
 ipcMain.handle('tv-rec-stop', async () => {
-  if (tvRecFinalizing) return { ok: false, error: 'Recording finalization is already in progress.' };
-  tvRecFinalizing = true;
-  try {
-    const filePath = tvRecFilePath;
-    const fileName = tvRecFileName;
-    const durationSec = tvRecStartedAt ? Math.max(0, Math.round((Date.now() - tvRecStartedAt) / 1000)) : 0;
-    const writer = tvRecWriter;
-    tvRecWriter = null;
-    tvRecStream = null;
-    const writeResult = writer
-      ? await writer.close()
-      : { bytes: tvRecBytes, error: new Error('Recording output writer is unavailable.') };
-    tvRecBytes = writeResult.bytes;
-    const bytes = tvRecBytes;
-    const writeError = writeResult.error;
-    tvRecStartedAt = 0;
-    if (writeError) {
-      return {
-        ok: false,
-        error: `Recording write failed; the partial file was preserved. ${writeError.message || writeError}`,
-        filePath,
-        fileName,
-        bytes,
-        durationSec,
-        format: path.extname(filePath).replace(/^\./, '').toLowerCase() || 'webm'
-      };
+  if (tvRecFinalizer.isFinalizing()) return { ok: false, error: 'Recording finalization is already in progress.' };
+  const filePath = tvRecFilePath;
+  const fileName = tvRecFileName;
+  const durationSec = tvRecStartedAt ? Math.max(0, Math.round((Date.now() - tvRecStartedAt) / 1000)) : 0;
+  const mimeType = tvRecMimeType;
+  const hasAudio = tvRecHasAudio;
+  const writer = tvRecWriter;
+  tvRecWriter = null;
+  tvRecStream = null;
+  tvRecMimeType = '';
+  return tvRecFinalizer.stopAndFinalize({
+    writer,
+    filePath,
+    fileName,
+    durationSec,
+    mimeType,
+    hasAudio,
+    fallbackBytes: tvRecBytes,
+    isShutdown: () => tvRecShutdownRequested,
+    onWriterClosed: (writeResult) => {
+      tvRecBytes = writeResult.bytes;
+      tvRecStartedAt = 0;
     }
-    const finalized = await ensureIosCompatibleMp4(filePath, tvRecMimeType, tvRecHasAudio);
-    tvRecMimeType = '';
-    return {
-      ok: true,
-      filePath: finalized.filePath || filePath,
-      fileName: finalized.fileName || fileName,
-      bytes: typeof finalized.bytes === 'number' ? finalized.bytes : bytes,
-      durationSec,
-      format: finalized.format || 'mp4',
-      remuxed: !!finalized.remuxed,
-      transcoded: !!finalized.transcoded,
-      warning: finalized.warning || ''
-    };
-  } catch (err) {
-    return { ok: false, error: err.message || String(err) };
-  } finally {
-    tvRecFinalizing = false;
-  }
+  });
 });
 
 ipcMain.handle('tv-rec-list', async () => {

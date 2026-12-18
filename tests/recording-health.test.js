@@ -1,11 +1,21 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   audioTrackChanged,
   audioCountersProgressed,
   classifyStageMicHealth,
+  createAudioContextMonitor,
+  createRecordingFinalizationCoordinator,
   createSerializedChunkWriter,
+  evaluateDiskSpace,
+  parseFfmpegProgressLine,
   resolveRecordingAudioHealth,
+  runMonitoredFfmpeg,
+  safeReplaceFile,
+  shouldReplaceStageMicPeer,
   syncAudioTrackBinding,
   syncRemoteAudioTrack,
   writeChunkToStream
@@ -434,4 +444,538 @@ test('requires both decoded samples and mixer attachment before declaring record
   assert.equal(resolveRecordingAudioHealth('interrupted', true, true), 'interrupted');
   assert.equal(resolveRecordingAudioHealth('receiving', true, true), 'receiving');
   assert.equal(resolveRecordingAudioHealth('receiving', false, false), 'receiving');
+  assert.equal(resolveRecordingAudioHealth('receiving', true, true, false), 'audio-context-suspended');
+});
+
+// =========================================================================
+// FFMPEG FINALIZATION RELIABILITY TESTS
+// =========================================================================
+
+class MockChildProcess extends EventEmitter {
+  constructor({ exitOnTerm = true, exitOnKill = true, exitDelayMs = 10 } = {}) {
+    super();
+    this.stdout = new EventEmitter();
+    this.stderr = new EventEmitter();
+    this.killedWith = [];
+    this.exited = false;
+    this.exitOnTerm = exitOnTerm;
+    this.exitOnKill = exitOnKill;
+    this.exitDelayMs = exitDelayMs;
+  }
+
+  kill(signal) {
+    this.killedWith.push(signal);
+    if (!this.exited && ((signal === 'SIGTERM' && this.exitOnTerm) || (signal === 'SIGKILL' && this.exitOnKill))) {
+      setTimeout(() => {
+        if (!this.exited) {
+          this.exited = true;
+          this.emit('close', null);
+        }
+      }, this.exitDelayMs);
+    }
+    return true;
+  }
+}
+
+test('ffmpeg: normal successful remux reports progress and atomically replaces original file', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-test-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.mp4');
+    const tempOutPath = path.join(tmpDir, 'service.ios-tmp.mp4');
+    fs.writeFileSync(inputPath, 'original-fmp4-bytes');
+    const progressEvents = [];
+
+    const run = runMonitoredFfmpeg({
+      spawn(_bin, args) {
+        assert.ok(args.includes('-progress'));
+        assert.ok(args.includes('pipe:1'));
+        const child = new MockChildProcess();
+        setTimeout(() => {
+          fs.writeFileSync(tempOutPath, 'remuxed-faststart-mp4-bytes');
+          child.stdout.emit('data', Buffer.from('out_time_us=10000000\ntotal_size=1024\nspeed=25.0x\nprogress=continue\n'));
+          child.stdout.emit('data', Buffer.from('out_time_us=20000000\ntotal_size=2048\nspeed=28.0x\nprogress=end\n'));
+          child.emit('close', 0);
+        }, 10);
+        return child;
+      },
+      args: ['-y', '-i', inputPath, tempOutPath],
+      stallTimeoutMs: 500,
+      onProgress: (p) => progressEvents.push(p)
+    });
+
+    const res = await run.promise;
+    assert.equal(res.ok, true);
+    assert.equal(res.stalled, false);
+    assert.equal(res.cancelled, false);
+    assert.ok(progressEvents.length >= 2);
+    assert.equal(progressEvents[progressEvents.length - 1].processedSec, 20);
+
+    safeReplaceFile(fs, inputPath, tempOutPath, inputPath);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'remuxed-faststart-mp4-bytes');
+    assert.equal(fs.existsSync(tempOutPath), false);
+    assert.equal(fs.existsSync(`${inputPath}.orig-bak`), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: slow but steadily progressing conversion exceeds stall timeout without being killed', async () => {
+  let child;
+  const run = runMonitoredFfmpeg({
+    spawn() {
+      child = new MockChildProcess();
+      let step = 0;
+      const tick = setInterval(() => {
+        step += 1;
+        child.stdout.emit('data', Buffer.from(`out_time_us=${step * 5000000}\nprogress=continue\n`));
+        if (step >= 5) {
+          clearInterval(tick);
+          child.stdout.emit('data', Buffer.from('progress=end\n'));
+          child.emit('close', 0);
+        }
+      }, 40);
+      return child;
+    },
+    args: ['-i', 'in.webm', 'out.mp4'],
+    stallTimeoutMs: 110,
+    pollIntervalMs: 25
+  });
+
+  const res = await run.promise;
+  assert.equal(res.ok, true);
+  assert.equal(res.stalled, false);
+  assert.equal(child.killedWith.length, 0);
+});
+
+test('ffmpeg: child ignoring SIGTERM escalates to SIGKILL and waits for exit before resolving/cleaning temp', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-sigkill-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.mp4');
+    const tempOutPath = path.join(tmpDir, 'service.ios-tmp.mp4');
+    fs.writeFileSync(inputPath, 'intact-original-recording');
+
+    let child;
+    let resolvedBeforeExit = false;
+    const coordinator = createRecordingFinalizationCoordinator({
+      fs,
+      path,
+      spawn() {
+        child = new MockChildProcess({ exitOnTerm: false, exitOnKill: true, exitDelayMs: 25 });
+        fs.writeFileSync(tempOutPath, 'partial-temp-output');
+        return child;
+      },
+      stallTimeoutMs: 60,
+      pollIntervalMs: 15,
+      killGraceMs: 40,
+      postKillWaitMs: 100
+    });
+
+    const finalizePromise = coordinator.finalizeFile(inputPath, 'video/mp4;codecs=avc1,mp4a.40.2', true, { durationSec: 60 });
+    finalizePromise.then(() => {
+      if (child && !child.exited) resolvedBeforeExit = true;
+    });
+
+    const res = await finalizePromise;
+    assert.equal(resolvedBeforeExit, false, 'Must not resolve before child exits');
+    assert.equal(child.exited, true);
+    assert.deepEqual(child.killedWith, ['SIGTERM', 'SIGKILL']);
+    assert.equal(res.ok, true);
+    assert.equal(res.stalled, true);
+    assert.equal(res.unresolved, undefined);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'intact-original-recording');
+    assert.equal(fs.existsSync(tempOutPath), false, 'Temp file should be cleaned only after child exited');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: unresolved child after SIGKILL safety deadline preserves both original and active temp file', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-unresolved-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.mp4');
+    const tempOutPath = path.join(tmpDir, 'service.ios-tmp.mp4');
+    fs.writeFileSync(inputPath, 'intact-original-recording');
+
+    let child;
+    const coordinator = createRecordingFinalizationCoordinator({
+      fs,
+      path,
+      spawn() {
+        child = new MockChildProcess({ exitOnTerm: false, exitOnKill: false });
+        fs.writeFileSync(tempOutPath, 'potentially-locked-temp-file');
+        return child;
+      },
+      stallTimeoutMs: 50,
+      pollIntervalMs: 15,
+      killGraceMs: 30,
+      postKillWaitMs: 40
+    });
+
+    const res = await coordinator.finalizeFile(inputPath, 'video/mp4;codecs=avc1,mp4a.40.2', true, { durationSec: 60 });
+    assert.deepEqual(child.killedWith, ['SIGTERM', 'SIGKILL']);
+    assert.equal(child.exited, false);
+    assert.equal(res.unresolved, true);
+    assert.equal(res.skipped, undefined);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'intact-original-recording');
+    assert.equal(fs.existsSync(tempOutPath), true, 'Temp file must NOT be deleted while child may still hold it');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: process error and failed replacement never destroy original recording', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-err-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.mp4');
+    fs.writeFileSync(inputPath, 'precious-service-video');
+
+    const spawnErrRun = runMonitoredFfmpeg({
+      spawn() { throw new Error('ENOENT ffmpeg'); },
+      args: ['-i', inputPath, 'out.mp4']
+    });
+    const spawnErrRes = await spawnErrRun.promise;
+    assert.equal(spawnErrRes.ok, false);
+    assert.match(spawnErrRes.stderr, /ENOENT/);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'precious-service-video');
+
+    const childErrRun = runMonitoredFfmpeg({
+      spawn() {
+        const c = new MockChildProcess();
+        setTimeout(() => c.emit('error', new Error('decoder crash')), 5);
+        return c;
+      },
+      args: ['-i', inputPath, 'out.mp4']
+    });
+    const childErrRes = await childErrRun.promise;
+    assert.equal(childErrRes.ok, false);
+    assert.match(childErrRes.stderr, /decoder crash/);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'precious-service-video');
+
+    // Simulate rename failure after backup: original must be restored automatically
+    const fakeFs = {
+      files: new Map([[inputPath, 'precious-service-video']]),
+      existsSync(p) { return this.files.has(p); },
+      unlinkSync(p) { this.files.delete(p); },
+      renameSync(from, to) {
+        if (from.endsWith('.ios-tmp.mp4')) throw new Error('simulated EACCES');
+        this.files.set(to, this.files.get(from));
+        this.files.delete(from);
+      }
+    };
+    assert.throws(() => safeReplaceFile(fakeFs, inputPath, `${inputPath}.ios-tmp.mp4`, inputPath), /EACCES/);
+    assert.equal(fakeFs.files.get(inputPath), 'precious-service-video');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: cancellation during writer.close() prevents FFmpeg from spawning and preserves original', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-cancel-close-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.webm');
+    fs.writeFileSync(inputPath, 'original-webm-recording');
+    let spawnCount = 0;
+
+    const coordinator = createRecordingFinalizationCoordinator({
+      fs,
+      path,
+      spawn() {
+        spawnCount += 1;
+        return new MockChildProcess();
+      }
+    });
+
+    const slowWriter = {
+      close() {
+        return new Promise((resolve) => {
+          setTimeout(() => resolve({ bytes: 23, error: null, pendingBytes: 0 }), 40);
+        });
+      }
+    };
+
+    const stopPromise = coordinator.stopAndFinalize({
+      writer: slowWriter,
+      filePath: inputPath,
+      fileName: 'service.webm',
+      durationSec: 30,
+      mimeType: 'video/webm;codecs=vp8,opus',
+      hasAudio: true
+    });
+
+    // Cancel arrives while writer.close() is still in flight
+    setTimeout(() => coordinator.cancel('user-cancelled'), 10);
+
+    const res = await stopPromise;
+    assert.equal(spawnCount, 0, 'FFmpeg must not spawn after cancellation during writer.close()');
+    assert.equal(res.ok, true);
+    assert.equal(res.skipped, true);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'original-webm-recording');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: cancellation between stages prevents next stage from starting and blocks duplicate finalization', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zioncast-rec-cancel-stage-'));
+  try {
+    const inputPath = path.join(tmpDir, 'service.mp4');
+    fs.writeFileSync(inputPath, 'original-mp4-recording');
+    let spawnCount = 0;
+
+    const coordinator = createRecordingFinalizationCoordinator({
+      fs,
+      path,
+      spawn() {
+        spawnCount += 1;
+        const c = new MockChildProcess({ exitOnTerm: true, exitDelayMs: 10 });
+        // Stage 1 fails cleanly with non-zero code after 30ms; cancel arrives before stage 2
+        setTimeout(() => {
+          if (!c.exited) {
+            c.exited = true;
+            c.emit('close', 1);
+          }
+        }, 30);
+        return c;
+      }
+    });
+
+    const fastWriter = {
+      close: async () => ({ bytes: 22, error: null, pendingBytes: 0 })
+    };
+
+    const firstPromise = coordinator.stopAndFinalize({
+      writer: fastWriter,
+      filePath: inputPath,
+      fileName: 'service.mp4',
+      durationSec: 60,
+      mimeType: 'video/mp4;codecs=avc1,mp4a.40.2',
+      hasAudio: true
+    });
+
+    // Duplicate stopAndFinalize while already finalizing must be rejected by real coordinator
+    const duplicateRes = await coordinator.stopAndFinalize({
+      writer: fastWriter,
+      filePath: inputPath,
+      fileName: 'service.mp4',
+      durationSec: 60
+    });
+    assert.equal(duplicateRes.ok, false);
+    assert.match(duplicateRes.error, /already in progress/);
+
+    // Cancel during stage 1 so stage 2 (full transcode) must never start
+    setTimeout(() => coordinator.cancel('user-cancelled'), 10);
+
+    const firstRes = await firstPromise;
+    assert.equal(spawnCount, 1, 'Stage 2 must not spawn after cancellation');
+    assert.equal(firstRes.ok, true);
+    assert.equal(firstRes.skipped, true);
+    assert.equal(fs.readFileSync(inputPath, 'utf8'), 'original-mp4-recording');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg: progress parser handles out_time_us, out_time, total_size, frame, and stderr time', () => {
+  const state = { processedSec: 0, totalSize: 0, frame: 0, speed: '', ended: false };
+  assert.equal(parseFfmpegProgressLine('out_time_us=15000000', state).progressed, true);
+  assert.equal(state.processedSec, 15);
+  assert.equal(parseFfmpegProgressLine('out_time_us=15000000', state).progressed, false);
+  assert.equal(parseFfmpegProgressLine('out_time=00:01:05.50', state).progressed, true);
+  assert.equal(state.processedSec, 65.5);
+  assert.equal(parseFfmpegProgressLine('total_size=524288', state).progressed, true);
+  assert.equal(parseFfmpegProgressLine('frame=120', state).progressed, true);
+  assert.equal(parseFfmpegProgressLine('speed=12.4x', state).progressed, false);
+  assert.equal(state.speed, '12.4x');
+  assert.equal(parseFfmpegProgressLine('frame= 200 fps=60 time=00:02:00.00 bitrate=128k', state).progressed, true);
+  assert.equal(state.processedSec, 120);
+});
+
+// =========================================================================
+// MICROPHONE QUICK-RELOAD RECONNECTION TESTS
+// =========================================================================
+
+test('microphone: quick /mic reload with new pubId replaces old connected peer immediately', () => {
+  const now = 100000;
+  // Old peer still reports connected and received samples 2 seconds ago
+  const samePubHealthy = shouldReplaceStageMicPeer({
+    hasExistingPeer: true,
+    forceRecovery: false,
+    currentPubId: 'mic-old123',
+    nextPubId: 'mic-old123',
+    peerState: 'connected',
+    hasLiveUnmutedTrack: true,
+    lastSampleAt: now - 2000,
+    now,
+    sampleTimeoutMs: 30000,
+    peerAgeMs: 60000,
+    offerPending: false
+  });
+  assert.equal(samePubHealthy, false, 'Healthy same-publisher peer must not be disrupted');
+
+  // Phone reloads quickly (<15s) and sends a new pubId
+  const newPubReload = shouldReplaceStageMicPeer({
+    hasExistingPeer: true,
+    forceRecovery: false,
+    currentPubId: 'mic-old123',
+    nextPubId: 'mic-new456',
+    peerState: 'connected',
+    hasLiveUnmutedTrack: true,
+    lastSampleAt: now - 2000,
+    now,
+    sampleTimeoutMs: 30000,
+    peerAgeMs: 60000,
+    offerPending: false
+  });
+  assert.equal(newPubReload, true, 'New publisher pubId must trigger immediate peer replacement');
+
+  // Verify old track, listeners, sink, and mixer binding are cleaned up on replacement
+  const slot = { track: null, stream: null, sink: null };
+  const binding = { track: null, source: null };
+  const oldTrack = { id: 'same-id', readyState: 'live', onmute() {}, onunmute() {}, onended() {} };
+  const newTrack = { id: 'same-id', readyState: 'live', onmute() {}, onunmute() {}, onended() {} };
+  const createSink = stream => ({ stream, paused: false, removed: false, pause() { this.paused = true; }, remove() { this.removed = true; } });
+  const createSource = track => ({ track, disconnected: false, connect() {}, disconnect() { this.disconnected = true; } });
+
+  const firstRemote = syncRemoteAudioTrack(slot, oldTrack, t => ({ t }), createSink);
+  const firstBinding = syncAudioTrackBinding(binding, oldTrack, createSource, {});
+
+  syncRemoteAudioTrack(slot, newTrack, t => ({ t }), createSink);
+  const replacedBinding = syncAudioTrackBinding(binding, newTrack, createSource, {});
+
+  assert.equal(oldTrack.onmute, null);
+  assert.equal(oldTrack.onunmute, null);
+  assert.equal(oldTrack.onended, null);
+  assert.equal(firstRemote.sink.paused, true);
+  assert.equal(firstRemote.sink.removed, true);
+  assert.equal(firstBinding.source.disconnected, true);
+  assert.equal(replacedBinding.action, 'replaced');
+  assert.equal(binding.track, newTrack);
+});
+
+// =========================================================================
+// RECORDING AUDIOCONTEXT HEALTH MONITOR TESTS
+// =========================================================================
+
+test('audiocontext: monitors running state, recovers from suspension, and surfaces failed resume', async () => {
+  let now = 10000;
+  let shouldResumeSucceed = true;
+  const listeners = new Set();
+  const events = [];
+  const destTrack = { readyState: 'live' };
+  const fakeCtx = {
+    state: 'running',
+    addEventListener(type, fn) { if (type === 'statechange') listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'statechange') listeners.delete(fn); },
+    async resume() {
+      if (shouldResumeSucceed) this.state = 'running';
+    }
+  };
+  const fakeDest = { stream: { getAudioTracks: () => [destTrack] } };
+
+  const monitor = createAudioContextMonitor({
+    audioCtx: fakeCtx,
+    destination: fakeDest,
+    minRetryIntervalMs: 3000,
+    now: () => now,
+    onStateChange: (info) => events.push(info)
+  });
+
+  // 1. Normal running state
+  assert.equal(monitor.getState().healthy, true);
+  assert.equal(monitor.getState().status, 'running');
+
+  // 2. Unexpected suspension + successful resume
+  fakeCtx.state = 'suspended';
+  const recovered = await monitor.check();
+  assert.equal(recovered.healthy, true);
+  assert.equal(recovered.status, 'running');
+  assert.equal(monitor.resumeAttempts, 1);
+
+  // 3. Failed resume is rate-limited and keeps audio health unhealthy even if WebRTC receives samples
+  shouldResumeSucceed = false;
+  fakeCtx.state = 'suspended';
+  now += 5000;
+  const failed1 = await monitor.check();
+  assert.equal(failed1.healthy, false);
+  assert.equal(failed1.status, 'suspended');
+  assert.equal(monitor.resumeAttempts, 2);
+  assert.equal(resolveRecordingAudioHealth('receiving', true, true, failed1.healthy), 'audio-context-suspended');
+
+  // Immediate re-check within backoff window does not spam resume()
+  now += 500;
+  await monitor.check();
+  assert.equal(monitor.resumeAttempts, 2);
+
+  // Clean stop removes listener
+  monitor.stop();
+  assert.equal(listeners.size, 0);
+});
+
+// =========================================================================
+// DISK-SPACE EVALUATION TESTS
+// =========================================================================
+
+test('disk space: evaluates low, critical, and finalization storage thresholds safely', () => {
+  const GB = 1024 * 1024 * 1024;
+  // Ample space for 10h recording (~35 GB expected)
+  const ok = evaluateDiskSpace({
+    availableBytes: 80 * GB,
+    expectedBytesForTenHours: 35 * GB,
+    currentRecordedBytes: 2 * GB,
+    isFinalizing: false
+  });
+  assert.equal(ok.level, 'ok');
+  assert.equal(ok.low, false);
+  assert.equal(ok.critical, false);
+
+  // Low space (below 10h estimate, above critical floor)
+  const low = evaluateDiskSpace({
+    availableBytes: 15 * GB,
+    expectedBytesForTenHours: 35 * GB,
+    currentRecordedBytes: 2 * GB,
+    isFinalizing: false
+  });
+  assert.equal(low.level, 'low');
+  assert.equal(low.low, true);
+  assert.equal(low.critical, false);
+  assert.equal(low.canFinalizeSafely, true);
+
+  // Critical space during recording (cannot safely hold temp copy for finalization)
+  const critical = evaluateDiskSpace({
+    availableBytes: 1.5 * GB,
+    expectedBytesForTenHours: 35 * GB,
+    currentRecordedBytes: 2 * GB,
+    isFinalizing: false
+  });
+  assert.equal(critical.level, 'critical');
+  assert.equal(critical.critical, true);
+  assert.equal(critical.canFinalizeSafely, false);
+
+  // Finalization check with insufficient temp space
+  const finUnsafe = evaluateDiskSpace({
+    availableBytes: 4 * GB,
+    currentRecordedBytes: 5 * GB,
+    isFinalizing: true
+  });
+  assert.equal(finUnsafe.critical, true);
+  assert.equal(finUnsafe.canFinalizeSafely, false);
+
+  // Finalization check with sufficient temp space
+  const finSafe = evaluateDiskSpace({
+    availableBytes: 12 * GB,
+    currentRecordedBytes: 5 * GB,
+    isFinalizing: true
+  });
+  assert.equal(finSafe.canFinalizeSafely, true);
+});
+
+// =========================================================================
+// REMOTE-SERVER CLEANUP & REGRESSION CHECKS
+// =========================================================================
+
+test('remote-server: stop() clears stageMicDisconnectTimer and error handlers do not reference undefined msg', () => {
+  const remoteServerSource = fs.readFileSync(path.join(__dirname, '..', 'remote-server.js'), 'utf8');
+  assert.doesNotMatch(remoteServerSource, /srv\.on\('error'[\s\S]{0,400}msg\.type/);
+  assert.match(remoteServerSource, /sendStageMicStatus\(micCaptureFailureStatus \|\| \(isMuted \? 'muted' : 'ready'\)\)/);
+  assert.match(remoteServerSource, /if \(this\.stageMicDisconnectTimer\)\s*\{\s*clearTimeout\(this\.stageMicDisconnectTimer\);\s*this\.stageMicDisconnectTimer = null;\s*\}/);
 });

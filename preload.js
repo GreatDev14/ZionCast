@@ -80,6 +80,10 @@ contextBridge.exposeInMainWorld('zionApi', {
   tvRecStart: (opts) => ipcRenderer.invoke('tv-rec-start', opts),
   tvRecChunk: (chunk) => ipcRenderer.invoke('tv-rec-chunk', chunk),
   tvRecStop: () => ipcRenderer.invoke('tv-rec-stop'),
+  tvRecCancelFinalization: () => ipcRenderer.invoke('tv-rec-cancel-finalization'),
+  onTvRecFinalizationProgress: (callback) => {
+    ipcRenderer.on('tv-rec-finalization-progress', (_event, data) => callback(data));
+  },
   tvRecList: () => ipcRenderer.invoke('tv-rec-list'),
   tvRecOpenFolder: (filePath) => ipcRenderer.invoke('tv-rec-open-folder', filePath),
   onTvRecShutdown: (callback) => {

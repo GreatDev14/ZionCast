@@ -364,24 +364,6 @@ class RemoteServer {
           if (err.code === 'EADDRINUSE' && currentPort < maxPort) {
             currentPort++;
             tryListen();
-          } else if (msg.type === 'stage-mic-hello') {
-            if (this.stageMicDisconnectTimer) {
-              clearTimeout(this.stageMicDisconnectTimer);
-              this.stageMicDisconnectTimer = null;
-            }
-            this.stageMicInfo = {
-              pubId: msg.pubId || '',
-              label: msg.label || 'Stage Speaker Mic Phone',
-              connectedAt: Date.now()
-            };
-            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
-          } else if (msg.type === 'stage-mic-bye') {
-            if (this.stageMicDisconnectTimer) {
-              clearTimeout(this.stageMicDisconnectTimer);
-              this.stageMicDisconnectTimer = null;
-            }
-            this.stageMicInfo = null;
-            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             resolve(false);
           }
@@ -419,24 +401,6 @@ class RemoteServer {
           if (err.code === 'EADDRINUSE' && currentPort < maxPort) {
             currentPort++;
             tryListen();
-          } else if (msg.type === 'stage-mic-hello') {
-            if (this.stageMicDisconnectTimer) {
-              clearTimeout(this.stageMicDisconnectTimer);
-              this.stageMicDisconnectTimer = null;
-            }
-            this.stageMicInfo = {
-              pubId: msg.pubId || '',
-              label: msg.label || 'Stage Speaker Mic Phone',
-              connectedAt: Date.now()
-            };
-            this.broadcastCamSignal({ type: 'stage-mic-joined', targetRole: 'viewer', mic: this.stageMicInfo });
-          } else if (msg.type === 'stage-mic-bye') {
-            if (this.stageMicDisconnectTimer) {
-              clearTimeout(this.stageMicDisconnectTimer);
-              this.stageMicDisconnectTimer = null;
-            }
-            this.stageMicInfo = null;
-            this.broadcastCamSignal({ type: 'stage-mic-left', targetRole: 'viewer' });
           } else {
             console.error('[Remote Server] Failed to bind port:', err);
             resolve(false);
@@ -6490,7 +6454,7 @@ renderCamerasUI(state);
             sseReconnectTimer = setTimeout(function() {
               sseReconnectTimer = null;
               if (isLive || micCaptureFailure) connectSSE(function() {
-                sendStageMicStatus(micCaptureFailureStatus || 'ready');
+                sendStageMicStatus(micCaptureFailureStatus || (isMuted ? 'muted' : 'ready'));
               });
             }, 2500);
           }
@@ -6710,6 +6674,10 @@ renderCamerasUI(state);
     if (this.camDisconnectTimers) {
       for (const t of this.camDisconnectTimers.values()) clearTimeout(t);
       this.camDisconnectTimers.clear();
+    }
+    if (this.stageMicDisconnectTimer) {
+      clearTimeout(this.stageMicDisconnectTimer);
+      this.stageMicDisconnectTimer = null;
     }
     if (this.httpsServer) {
       this.httpsServer.close();

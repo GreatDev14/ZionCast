@@ -72,6 +72,7 @@
           <span class="mini-dot rec-dot" id="tv-rec-header-dot"></span>
           <span id="tv-rec-header-label">Record</span>
           <span id="tv-rec-audio-alert" role="alert" style="display: none; color: #fca5a5; font-size: 0.68rem; font-weight: 800;">⚠ AUDIO LOST</span>
+          <span id="tv-rec-disk-alert" role="alert" style="display: none; color: #fcd34d; font-size: 0.68rem; font-weight: 800;">⚠ LOW DISK</span>
         </button>
         <button id="btn-check-updates" class="btn-header-neutral btn-version-pill" title="Check GitHub for latest ZionCast updates">
           <span id="update-badge-icon">🔄</span>
@@ -2040,6 +2041,10 @@ My chains are gone, I've been set free..."></textarea>
           </div>
           <div id="tv-rec-audio-health" role="status" aria-live="polite" style="font-size: 0.74rem; font-weight: 700; color: #94a3b8; margin-top: 8px;">Microphone audio status: checking connection</div>
           <div id="tv-rec-audio-warning" role="alert" aria-live="assertive" style="display: none; background: rgba(127, 29, 29, 0.55); border: 1px solid #ef4444; border-radius: 6px; color: #fecaca; font-size: 0.78rem; font-weight: 800; padding: 8px; margin-top: 6px;"></div>
+          <div id="tv-rec-finalizing-bar" role="status" aria-live="polite" style="display: none; align-items: center; justify-content: space-between; gap: 10px; background: rgba(14, 116, 144, 0.25); border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 6px; padding: 8px 10px; margin-top: 8px; flex-wrap: wrap;">
+            <span id="tv-rec-finalizing-text" style="font-size: 0.76rem; font-weight: 700; color: #bae6fd;">Finalizing MP4 recording…</span>
+            <button id="btn-tv-rec-skip-mp4" type="button" class="tv-rec-btn-secondary" style="padding: 4px 10px; font-size: 0.72rem; white-space: nowrap;">Keep Original File</button>
+          </div>
         </div>
 
         <!-- Settings Grid -->
