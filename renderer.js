@@ -12529,7 +12529,7 @@
             }
           }
           if (updateBadgeIcon) updateBadgeIcon.textContent = '🔄';
-          if (updateBadgeText) updateBadgeText.textContent = 'v1.7.10';
+          if (updateBadgeText) updateBadgeText.textContent = 'v2.0.0';
         }
       } catch (err) {
         console.warn('Update check warning:', err);
